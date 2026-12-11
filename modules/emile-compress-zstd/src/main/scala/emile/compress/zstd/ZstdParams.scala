@@ -20,7 +20,7 @@ import emile.compress.Budget
 /** Compression parameters for [[Encoder$ Encoder]]: the effort `level` (1..22). Build through
   * [[ZstdParams$ ZstdParams]] - [[ZstdParams.default]] is zstd's own level 3.
   */
-final case class ZstdParams private (level: Int)
+final case class ZstdParams private (level: Int) derives CanEqual
 
 /** Factories and the preset for [[ZstdParams]]. */
 object ZstdParams:
@@ -33,14 +33,12 @@ object ZstdParams:
     require(level >= 1 && level <= 22, s"level must be in 1..22, was $level")
     new ZstdParams(level)
 
-  given CanEqual[ZstdParams, ZstdParams] = CanEqual.derived
-
 /** Decompression parameters for [[Decoder$ Decoder]]: the [[Budget]] every decompression must
   * carry, and `windowLogMax` - the base-2 log of the largest back-reference window the decoder will
   * allocate for, zstd's own memory guard (default 27, a 128 MiB ceiling). Build through
   * [[ZstdDecodeParams$ ZstdDecodeParams]].
   */
-final case class ZstdDecodeParams private (budget: Budget, windowLogMax: Int)
+final case class ZstdDecodeParams private (budget: Budget, windowLogMax: Int) derives CanEqual
 
 /** Factories for [[ZstdDecodeParams]]. */
 object ZstdDecodeParams:
@@ -52,5 +50,3 @@ object ZstdDecodeParams:
   def apply(budget: Budget, windowLogMax: Int): ZstdDecodeParams =
     require(windowLogMax >= 10 && windowLogMax <= 31, s"windowLogMax must be in 10..31, was $windowLogMax")
     new ZstdDecodeParams(budget, windowLogMax)
-
-  given CanEqual[ZstdDecodeParams, ZstdDecodeParams] = CanEqual.derived

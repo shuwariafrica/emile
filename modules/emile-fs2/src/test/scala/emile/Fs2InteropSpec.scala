@@ -18,7 +18,7 @@ package emile
 import java.net.StandardSocketOptions
 import scala.concurrent.duration.*
 
-import boilerplate.effect.EffIO
+import boilerplate.effect.Eff
 import cats.effect.IO
 import fs2.Chunk
 import com.comcast.ip4s.IpAddress
@@ -28,7 +28,7 @@ import com.comcast.ip4s.SocketAddress
 
 import emile.Fs2Interop.*
 
-// Covers [[Fs2Interop.asFs2]] and [[Fs2Interop.acceptFs2]]: an emile [[TCPSocket]] / [[TCPServer]]
+// Covers `Fs2Interop.asFs2` and `Fs2Interop.acceptFs2`: an emile `TCPSocket` / `TCPServer`
 // adapts to `fs2.io.net.Socket[IO]` / `Stream[IO, Socket[IO]]` and round-trips a payload through
 // fs2's typed-`IO` API on both sides.
 final class Fs2InteropSpec extends Fs2EmileSuite:
@@ -40,8 +40,7 @@ final class Fs2InteropSpec extends Fs2EmileSuite:
     val payload: Chunk[Byte] = Chunk.array("emile-fs2-interop".getBytes("UTF-8"))
     TCP
       .bind(anyLoopback)
-      .widen[EmileError]
-      .use(server => EffIO.liftF(fs2RoundTrip(server, payload)))
+      .use(server => fs2RoundTrip(server, payload))
       .absolve
       .timeout(5.seconds)
   }
@@ -50,8 +49,7 @@ final class Fs2InteropSpec extends Fs2EmileSuite:
     val greeting: Chunk[Byte] = Chunk.array("hi".getBytes("UTF-8"))
     TCP
       .bind(anyLoopback)
-      .widen[EmileError]
-      .use(server => EffIO.liftF(shortReadFs2(server, greeting)))
+      .use(server => shortReadFs2(server, greeting))
       .absolve
       .timeout(5.seconds)
   }
@@ -60,8 +58,7 @@ final class Fs2InteropSpec extends Fs2EmileSuite:
     val payload: Chunk[Byte] = Chunk.array("HELLOWORLD".getBytes("UTF-8"))
     TCP
       .bind(anyLoopback)
-      .widen[EmileError]
-      .use(server => EffIO.liftF(noOverReadFs2(server, payload)))
+      .use(server => noOverReadFs2(server, payload))
       .absolve
       .timeout(5.seconds)
   }
@@ -69,15 +66,11 @@ final class Fs2InteropSpec extends Fs2EmileSuite:
   test("setOption(SO_KEEPALIVE, true) succeeds via the emile keep-alive setter") {
     TCP
       .bind(anyLoopback)
-      .widen[EmileError]
       .use(server =>
-        EffIO.liftF(
-          TCP
-            .connect(server.address)
-            .widen[EmileError]
-            .use(socket => EffIO.liftF(socket.asFs2.setOption(StandardSocketOptions.SO_KEEPALIVE, java.lang.Boolean.TRUE)))
-            .absolve
-        )
+        TCP
+          .connect(server.address)
+          .use(socket => socket.asFs2.setOption(StandardSocketOptions.SO_KEEPALIVE, java.lang.Boolean.TRUE))
+          .absolve
       )
       .absolve
       .timeout(5.seconds)
@@ -86,25 +79,19 @@ final class Fs2InteropSpec extends Fs2EmileSuite:
   test("setOption with an unsupported key raises IllegalArgumentException on the Throwable channel") {
     TCP
       .bind(anyLoopback)
-      .widen[EmileError]
       .use(server =>
-        EffIO.liftF(
-          TCP
-            .connect(server.address)
-            .widen[EmileError]
-            .use(socket =>
-              EffIO.liftF(
-                socket.asFs2
-                  .setOption(StandardSocketOptions.SO_RCVBUF, java.lang.Integer.valueOf(8192))
-                  .attempt
-                  .map {
-                    case Left(_: IllegalArgumentException) => ()
-                    case other => fail(s"expected IllegalArgumentException, got: $other")
-                  }
-              )
-            )
-            .absolve
-        )
+        TCP
+          .connect(server.address)
+          .use(socket =>
+            socket.asFs2
+              .setOption(StandardSocketOptions.SO_RCVBUF, java.lang.Integer.valueOf(8192))
+              .attempt
+              .map {
+                case Left(_: IllegalArgumentException) => ()
+                case other => fail(s"expected IllegalArgumentException, got: $other")
+              }
+          )
+          .absolve
       )
       .absolve
       .timeout(5.seconds)
@@ -139,12 +126,7 @@ final class Fs2InteropSpec extends Fs2EmileSuite:
   private def withConnectedFs2Socket(f: fs2.io.net.Socket[IO] => IO[Unit]): IO[Unit] =
     TCP
       .bind(anyLoopback)
-      .widen[EmileError]
-      .use(server =>
-        EffIO.liftF(
-          TCP.connect(server.address).widen[EmileError].use(socket => EffIO.liftF(f(socket.asFs2))).absolve
-        )
-      )
+      .use(server => TCP.connect(server.address).use(socket => f(socket.asFs2)).absolve)
       .absolve
       .timeout(5.seconds)
 
@@ -164,17 +146,14 @@ final class Fs2InteropSpec extends Fs2EmileSuite:
     val cliWork: IO[Unit] =
       TCP
         .connect(server.address)
-        .widen[EmileError]
-        .use(socket =>
-          EffIO.liftF {
-            val fs2Sock = socket.asFs2
-            for
-              _ <- fs2Sock.write(payload)
-              echo <- fs2Sock.read(payload.size)
-              _ <- IO(assertEquals(echo.fold(List.empty[Byte])(_.toList), payload.toList))
-            yield ()
-          }
-        )
+        .use { socket =>
+          val fs2Sock = socket.asFs2
+          for
+            _ <- fs2Sock.write(payload)
+            echo <- fs2Sock.read(payload.size)
+            _ <- IO(assertEquals(echo.fold(List.empty[Byte])(_.toList), payload.toList))
+          yield ()
+        }
         .absolve
 
     srvWork.background.use(_ => cliWork)
@@ -191,8 +170,7 @@ final class Fs2InteropSpec extends Fs2EmileSuite:
     val cliWork: IO[Unit] =
       TCP
         .connect(server.address)
-        .widen[EmileError]
-        .use(socket => EffIO.liftF(socket.asFs2.readN(greeting.size + 1).map(chunk => assertEquals(chunk.toList, greeting.toList))))
+        .use(socket => socket.asFs2.readN(greeting.size + 1).map(chunk => assertEquals(chunk.toList, greeting.toList)))
         .absolve
 
     srvWork.background.use(_ => cliWork)
@@ -205,17 +183,14 @@ final class Fs2InteropSpec extends Fs2EmileSuite:
     val cliWork: IO[Unit] =
       TCP
         .connect(server.address)
-        .widen[EmileError]
-        .use(socket =>
-          EffIO.liftF {
-            val fs2Sock = socket.asFs2
-            for
-              first <- fs2Sock.readN(4)
-              rest <- fs2Sock.readN(6)
-              _ <- IO(assertEquals((first ++ rest).toList, payload.toList))
-            yield ()
-          }
-        )
+        .use { socket =>
+          val fs2Sock = socket.asFs2
+          for
+            first <- fs2Sock.readN(4)
+            rest <- fs2Sock.readN(6)
+            _ <- IO(assertEquals((first ++ rest).toList, payload.toList))
+          yield ()
+        }
         .absolve
 
     srvWork.background.use(_ => cliWork)

@@ -38,7 +38,7 @@ object Budget:
     require(limit >= 0, s"budget must be non-negative, was $limit")
     limit
 
-  given CanEqual[Budget, Budget] = CanEqual.derived
+  given canEqual: CanEqual[Budget, Budget] = CanEqual.derived
 
   extension (budget: Budget)
     /** The byte ceiling, or a negative value when [[unlimited]]. */

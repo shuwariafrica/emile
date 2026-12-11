@@ -17,7 +17,7 @@ package emile
 
 import scala.concurrent.duration.*
 
-import boilerplate.effect.EffIO
+import boilerplate.effect.Eff
 import cats.effect.IO
 import cats.effect.Ref
 import fs2.Chunk
@@ -26,7 +26,7 @@ import com.comcast.ip4s.Ipv4Address
 import com.comcast.ip4s.Port
 import com.comcast.ip4s.SocketAddress
 
-// Covers [[StreamServer.serve]]'s graceful-shutdown contract: once shutdown is requested the
+// Covers `StreamServer.serve`'s graceful-shutdown contract: once shutdown is requested the
 // server stops accepting, and an in-flight handler runs to completion (it drains, it is not
 // cancelled) before `serve` returns.
 final class GracefulShutdownSpec extends EmileSuite:
@@ -37,8 +37,7 @@ final class GracefulShutdownSpec extends EmileSuite:
   test("shutdown drains an in-flight handler to completion rather than cancelling it") {
     TCP
       .bind(anyLoopback, TCPOptions.server)
-      .widen[EmileError]
-      .use(server => EffIO.liftF(drainInFlight(server)))
+      .use(server => drainInFlight(server))
       .absolve
       .timeout(20.seconds)
   }
@@ -50,7 +49,7 @@ final class GracefulShutdownSpec extends EmileSuite:
       shutdown <- IO.deferred[Unit]
       // The handler signals it is in flight, does slow work, then records completion - which only runs
       // if the drain lets it finish rather than cancelling it mid-sleep.
-      handler = (_: TCPSocket) => EffIO.liftF(started.complete(()).attempt.void *> IO.sleep(600.millis) *> completed.set(true))
+      handler = (_: TCPSocket) => started.complete(()).attempt.void *> IO.sleep(600.millis) *> completed.set(true)
       serveFib <- server.serve(4, shutdown.get)(handler)(_ => IO.unit).absolve.start
       // A client connects and holds the socket open so the handler stays in flight until shutdown.
       clientFib <- clientHold(server).start
@@ -65,8 +64,7 @@ final class GracefulShutdownSpec extends EmileSuite:
   private def clientHold(server: TCPServer): IO[Unit] =
     TCP
       .connect(server.address)
-      .widen[EmileError]
-      .use(socket => EffIO.liftF(socket.write(Chunk.array("hello".getBytes("UTF-8"))).absolve *> IO.never[Unit]))
+      .use(socket => socket.write(Chunk.array("hello".getBytes("UTF-8"))).absolve *> IO.never[Unit])
       .absolve
 
 end GracefulShutdownSpec

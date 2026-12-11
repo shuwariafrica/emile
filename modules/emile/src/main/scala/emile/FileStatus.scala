@@ -33,9 +33,9 @@ object FileTime:
   /** A time `seconds` past the epoch, with an additional `nanos` (`0 .. 999999999`). */
   def apply(seconds: Long, nanos: Long): FileTime = (seconds, nanos)
 
-  given CanEqual[FileTime, FileTime] = CanEqual.derived
+  given canEqual: CanEqual[FileTime, FileTime] = CanEqual.derived
 
-  given Ordering[FileTime] = Ordering.by(t => (t._1, t._2))
+  given ordering: Ordering[FileTime] = Ordering.by(t => (t._1, t._2))
 
   extension (time: FileTime)
     /** Whole seconds since the Unix epoch. */
@@ -80,8 +80,12 @@ final case class FileStatus(
   creation: FileTime
 ) derives CanEqual
 
-/** Type and permission queries over [[FileStatus]], and the `uv_stat_t` reader. */
+/** Type queries over [[FileStatus]], whatever this platform reads from its mode word, and the
+  * `uv_stat_t` reader.
+  */
 object FileStatus:
+
+  export FileStatusPlatform.*
 
   extension (status: FileStatus)
     /** A regular file. */
@@ -92,11 +96,6 @@ object FileStatus:
 
     /** A symbolic link - only ever true from [[FS$ FS]].lstat, as `stat` follows the link. */
     def isSymlink: Boolean = stat.S_ISLNK(status.mode.toUInt) != 0
-
-    /** The permission bits - the low twelve of `mode` (`rwx` triples plus set-user-id,
-      * set-group-id, and the sticky bit) as an octal `Int`.
-      */
-    def permissions: Int = (status.mode & 0xfffL).toInt
 
   // Reads a completed uv_stat_t into an owned FileStatus; the timespec fields are long pairs (.atN
   // yields a Ptr to each). Called before the request is cleaned up, while the statbuf is still live.

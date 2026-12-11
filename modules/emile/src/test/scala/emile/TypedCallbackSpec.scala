@@ -18,7 +18,7 @@ package emile
 import scala.concurrent.duration.*
 
 import boilerplate.Slice
-import boilerplate.effect.EffIO
+import boilerplate.effect.Eff
 import cats.effect.IO
 import fs2.Chunk
 import com.comcast.ip4s.IpAddress
@@ -43,53 +43,41 @@ final class TypedCallbackSpec extends EmileSuite:
   test("onLoop surfaces a synchronous application error on the union channel, and a success value") {
     TCP
       .bind(anyLoopback)
-      .widen[EmileError]
       .use(server =>
-        EffIO.liftF(
-          TCP
-            .connect(server.address)
-            .widen[EmileError]
-            .use(socket =>
-              EffIO.liftF(
-                for
-                  failed <- socket.onLoop[AppError, Int](Left(AppError.Rejected)).either
-                  succeeded <- socket.onLoop[AppError, Int](Right(7)).either
-                  _ <- IO(assertEquals(failed, Left(AppError.Rejected): Either[EmileError.IO | AppError, Int]))
-                  _ <- IO(assertEquals(succeeded, Right(7): Either[EmileError.IO | AppError, Int]))
-                yield ()
-              )
-            )
-            .absolve
-        )
+        TCP
+          .connect(server.address)
+          .use(socket =>
+            for
+              failed <- socket.onLoop[AppError, Int](Left(AppError.Rejected)).either.absolve
+              succeeded <- socket.onLoop[AppError, Int](Right(7)).either.absolve
+              _ <- IO(assertEquals(failed, Left(AppError.Rejected): Either[EmileError.IO | AppError, Int]))
+              _ <- IO(assertEquals(succeeded, Right(7): Either[EmileError.IO | AppError, Int]))
+            yield ()
+          )
+          .absolve
       )
       .absolve
       .timeout(5.seconds)
   }
 
   test("consume surfaces the application's own error on the union channel") {
-    runReading(socket => socket.consume((_: Slice) => Left(AppError.Malformed(1))).either)(AppError.Malformed(1))
+    runReading(socket => socket.consume((_: Slice) => Left(AppError.Malformed(1))).either.absolve)(AppError.Malformed(1))
   }
 
   test("the borrowed read threads the application error from its callback onto the union channel") {
-    runReading(socket => socket.read((_: Slice) => EffIO.fail(AppError.Rejected)).either.map(_.map(_ => ())))(AppError.Rejected)
+    runReading(socket => socket.read((_: Slice) => Eff.fail(AppError.Rejected)).either.absolve.map(_.map(_ => ())))(AppError.Rejected)
   }
 
   // Serves one chunk from the peer, then runs `read` on the client and asserts the expected union error.
   private def runReading(read: TCPSocket => IO[Either[EmileError.IO | AppError, Unit]])(expected: EmileError.IO | AppError): IO[Unit] =
     TCP
       .bind(anyLoopback)
-      .widen[EmileError]
       .use(server =>
-        EffIO.liftF(
-          feedOneChunk(server).background.use(_ =>
-            TCP
-              .connect(server.address)
-              .widen[EmileError]
-              .use(socket =>
-                EffIO.liftF(read(socket).map(result => assertEquals(result, Left(expected): Either[EmileError.IO | AppError, Unit])))
-              )
-              .absolve
-          )
+        feedOneChunk(server).background.use(_ =>
+          TCP
+            .connect(server.address)
+            .use(socket => read(socket).map(result => assertEquals(result, Left(expected): Either[EmileError.IO | AppError, Unit])))
+            .absolve
         )
       )
       .absolve
@@ -97,7 +85,7 @@ final class TypedCallbackSpec extends EmileSuite:
 
   private def feedOneChunk(server: TCPServer): IO[Unit] =
     server.accepted
-      .evalMap(_.use(socket => socket.write(payload).flatMap(_ => EffIO.liftF(IO.never[Unit]))))
+      .evalMap(_.use(socket => socket.write(payload).flatMap(_ => IO.never[Unit])))
       .head
       .compile
       .drain

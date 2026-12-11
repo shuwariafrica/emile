@@ -28,20 +28,20 @@ import cats.effect.IO
 
 // Covers the signal supervisor: a single delivery reaches every concurrent watcher (`SIGURG`,
 // whose default disposition is to be ignored), and the prior disposition is restored when the last
-// subscriber for a signal unsubscribes (`SIGUSR1`).
+// subscriber for a signal unsubscribes.
 final class SignalSupervisorSpec extends EmileSuite:
 
   test("a raised signal reaches every concurrent watcher") {
-    val watch = Signal.watch(SignalNumber(posix.SIGURG)).head.compile.drain.absolve
+    val watch = Signal.watch(CatchableSignal.of(posix.SIGURG).getOrElse(fail("SIGURG is catchable"))).head.compile.drain.absolve
     val raise = IO.sleep(250.millis) *> IO(clib.raise(posix.SIGURG): Unit)
     watch.both(watch).both(raise).timeout(5.seconds).void
   }
 
-  // SIGUSR1 is unused by other specs. Its disposition is set to ignore before watching so the
-  // assertion discriminates a true restore from libuv's plain stop (which leaves SIG_DFL) and from
-  // never uninstalling (which leaves libuv's own handler).
+  // The spare signal is watched by no other suite. Its disposition is set to ignore before watching
+  // so the assertion discriminates a true restore from libuv's plain stop (which leaves SIG_DFL) and
+  // from never uninstalling (which leaves libuv's own handler).
   test("the prior disposition is restored when the last subscriber unsubscribes") {
-    val signum = SignalNumber.SIGUSR1
+    val signum = PlatformFixtures.spare
     val sig = SignalNumber.unwrap(signum)
     val ignore = address(clib.SIG_IGN)
     val watch = Signal.watch(signum).compile.drain.absolve

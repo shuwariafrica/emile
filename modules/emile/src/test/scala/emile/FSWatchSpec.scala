@@ -20,33 +20,49 @@ import java.io.FileOutputStream
 import java.nio.file.Path
 import scala.concurrent.duration.*
 
-import boilerplate.effect.EffIO
+import boilerplate.effect.Eff
 import cats.effect.IO
 import cats.effect.Resource
 
-// Covers [[FS]]: a real change to a watched path surfaces on `events` and as a coalesced `changes`
-// pulse, [[FS$ FS]].poll detects a change by stat-polling, a watch of a missing path fails with a
-// typed error, and a second concurrent consumer fails with [[EmileError.IO.ConflictingOperation]].
+// Covers `FS`: a real change to a watched path surfaces on `events` and as a coalesced `changes`
+// pulse, `FS`.poll detects a change by stat-polling, a watch of a missing path fails with a
+// typed error, and a second concurrent consumer fails with `EmileError.IO.ConflictingOperation`.
 final class FSWatchSpec extends EmileSuite:
 
   test("watch reports a change to the watched file") {
     tempFile("emile FS watch probe".getBytes("UTF-8")).use: file =>
       FS.watch(file.toPath)
         .use(fs =>
-          EffIO.liftF(
-            for
-              _ <- IO.blocking(append(file, " changed".getBytes("UTF-8")))
-              events <- fs.events.take(1).compile.toList.absolve.timeout(10.seconds)
-              _ <- IO(assert(events.exists(_.changes.nonEmpty), s"expected a filesystem change, got: $events"))
-            yield ()
-          )
+          for
+            _ <- IO.blocking(append(file, " changed".getBytes("UTF-8")))
+            events <- fs.events.take(1).compile.toList.absolve.timeout(10.seconds)
+            _ <- IO(assert(events.exists(_.changes.nonEmpty), s"expected a filesystem change, got: $events"))
+          yield ()
         )
         .absolve
   }
 
+  test("an events stream parked when the watcher releases ends with AlreadyClosed") {
+    tempFile("emile FS release probe".getBytes("UTF-8")).use: file =>
+      FS.watch(file.toPath)
+        .use(fs => fs.events.head.compile.drain.either.absolve.start.flatMap(fibre => IO.sleep(200.millis).as(fibre)))
+        .absolve
+        .flatMap(fibre => fibre.joinWithNever.timeout(10.seconds))
+        .map(outcome => assertEquals(outcome, Left(EmileError.IO.AlreadyClosed): Either[EmileError.IO, Unit]))
+  }
+
+  test("a changes stream parked when the watcher releases ends with AlreadyClosed") {
+    tempFile("emile FS release probe".getBytes("UTF-8")).use: file =>
+      FS.watch(file.toPath)
+        .use(fs => fs.changes.head.compile.drain.either.absolve.start.flatMap(fibre => IO.sleep(200.millis).as(fibre)))
+        .absolve
+        .flatMap(fibre => fibre.joinWithNever.timeout(10.seconds))
+        .map(outcome => assertEquals(outcome, Left(EmileError.IO.AlreadyClosed): Either[EmileError.IO, Unit]))
+  }
+
   test("watch of a missing path fails with a typed IO error") {
     val missing = Path.of(s"/tmp/emile-fswatch-missing-${System.nanoTime}")
-    FS.watch(missing).use(_ => EffIO.liftF(IO.unit)).either.map {
+    FS.watch(missing).use(_ => IO.unit).either.absolve.map {
       case Left(_: EmileError.IO) => ()
       case other => fail(s"expected EmileError.IO, got: $other")
     }
@@ -56,13 +72,11 @@ final class FSWatchSpec extends EmileSuite:
     tempFile("emile FS changes probe".getBytes("UTF-8")).use: file =>
       FS.watch(file.toPath)
         .use(fs =>
-          EffIO.liftF(
-            for
-              _ <- IO.blocking(append(file, " changed".getBytes("UTF-8")))
-              pulses <- fs.changes.take(1).compile.toList.absolve.timeout(10.seconds)
-              _ <- IO(assertEquals(pulses, List(())))
-            yield ()
-          )
+          for
+            _ <- IO.blocking(append(file, " changed".getBytes("UTF-8")))
+            pulses <- fs.changes.take(1).compile.toList.absolve.timeout(10.seconds)
+            _ <- IO(assertEquals(pulses, List(())))
+          yield ()
         )
         .absolve
   }
@@ -71,15 +85,13 @@ final class FSWatchSpec extends EmileSuite:
     tempFile("emile FS poll probe".getBytes("UTF-8")).use: file =>
       FS.poll(file.toPath, 200.millis)
         .use(fs =>
-          EffIO.liftF(
-            for
-              // let the first poll record the baseline stat, then change the file's size
-              _ <- IO.sleep(500.millis)
-              _ <- IO.blocking(append(file, " changed".getBytes("UTF-8")))
-              events <- fs.events.take(1).compile.toList.absolve.timeout(15.seconds)
-              _ <- IO(assert(events.exists(_.changes.contains(FSChange.Changed)), s"expected a Changed event, got: $events"))
-            yield ()
-          )
+          for
+            // let the first poll record the baseline stat, then change the file's size
+            _ <- IO.sleep(500.millis)
+            _ <- IO.blocking(append(file, " changed".getBytes("UTF-8")))
+            events <- fs.events.take(1).compile.toList.absolve.timeout(15.seconds)
+            _ <- IO(assert(events.exists(_.changes.contains(FSChange.Changed)), s"expected a Changed event, got: $events"))
+          yield ()
         )
         .absolve
   }
@@ -88,18 +100,16 @@ final class FSWatchSpec extends EmileSuite:
     tempFile("emile FS guard probe".getBytes("UTF-8")).use: file =>
       FS.watch(file.toPath)
         .use(fs =>
-          EffIO.liftF(
-            for
-              // the first consumer holds the single-consumer slot; with no change it blocks on take
-              consuming <- fs.events.compile.drain.absolve.start
-              _ <- IO.sleep(200.millis)
-              result <- fs.events.take(1).compile.toList.either
-              _ <- consuming.cancel
-              _ <- IO(result match
-                     case Left(EmileError.IO.ConflictingOperation) => ()
-                     case other => fail(s"expected ConflictingOperation, got: $other"))
-            yield ()
-          )
+          for
+            // the first consumer holds the single-consumer slot; with no change it blocks on take
+            consuming <- fs.events.compile.drain.absolve.start
+            _ <- IO.sleep(200.millis)
+            result <- fs.events.take(1).compile.toList.either.absolve
+            _ <- consuming.cancel
+            _ <- IO(result match
+                   case Left(EmileError.IO.ConflictingOperation) => ()
+                   case other => fail(s"expected ConflictingOperation, got: $other"))
+          yield ()
         )
         .absolve
         .timeout(10.seconds)

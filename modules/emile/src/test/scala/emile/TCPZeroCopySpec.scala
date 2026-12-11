@@ -19,7 +19,7 @@ import scala.concurrent.duration.*
 import scala.util.control.NoStackTrace
 
 import boilerplate.Slice
-import boilerplate.effect.EffIO
+import boilerplate.effect.Eff
 import cats.effect.IO
 import fs2.Chunk
 import com.comcast.ip4s.IpAddress
@@ -80,12 +80,12 @@ final class TCPZeroCopySpec extends EmileSuite:
       server => acceptOne(server)(socket => socket.write(header).absolve.void),
       server =>
         connect(server)(socket =>
-          val decoded: EmIO[EmileError.IO | CodecErr, Option[Int]] =
+          val decoded: Eff[EmileError.IO | CodecErr, Option[Int]] =
             socket.read((slice: Slice) =>
-              if slice.length < 4 then EffIO.fail(CodecErr.ShortHeader(slice.length))
-              else EffIO.succeed(slice.readBE[Int](0))
+              if slice.length < 4 then Eff.fail(CodecErr.ShortHeader(slice.length))
+              else Eff.succeed(slice.readBE[Int](0))
             )
-          decoded.either.map {
+          decoded.either.absolve.map {
             case Right(Some(42)) => ()
             case other => fail(s"expected Right(Some(42)), got: $other")
           }
@@ -100,7 +100,7 @@ final class TCPZeroCopySpec extends EmileSuite:
       server =>
         connect(server)(socket =>
           for
-            escaped <- socket.read((slice: Slice) => EffIO.succeed(slice.toArray)).absolve
+            escaped <- socket.read((slice: Slice) => Eff.succeed(slice.toArray)).absolve
             _ <- IO(assertEquals(escaped.fold(List.empty[Byte])(_.toList), payload.toList))
           yield ()
         )
@@ -118,8 +118,8 @@ final class TCPZeroCopySpec extends EmileSuite:
       server =>
         connect(server) { socket =>
           val scratch = new Array[Byte](16)
-          def fillAndWrite(msg: String): EmIO[EmileError.IO, Unit] =
-            EffIO
+          def fillAndWrite(msg: String): Eff[EmileError.IO, Unit] =
+            Eff
               .suspend {
                 val bytes = msg.getBytes("UTF-8")
                 System.arraycopy(bytes, 0, scratch, 0, bytes.length)
@@ -159,16 +159,15 @@ final class TCPZeroCopySpec extends EmileSuite:
   }
 
   private def acceptOne(server: TCPServer)(handler: TCPSocket => IO[Unit]): IO[Unit] =
-    server.accepted.evalMap(_.use(socket => EffIO.liftF(handler(socket)))).head.compile.drain.absolve
+    server.accepted.evalMap(_.use(socket => handler(socket))).head.compile.drain.absolve
 
   private def connect(server: TCPServer)(body: TCPSocket => IO[Unit]): IO[Unit] =
-    TCP.connect(server.address).widen[EmileError].use(socket => EffIO.liftF(body(socket))).absolve
+    TCP.connect(server.address).use(socket => body(socket)).absolve
 
   private def roundTrip(serverWork: TCPServer => IO[Unit], clientWork: TCPServer => IO[Unit]): IO[Unit] =
     TCP
       .bind(anyLoopback)
-      .widen[EmileError]
-      .use(server => EffIO.liftF(serverWork(server).background.use(_ => clientWork(server))))
+      .use(server => serverWork(server).background.use(_ => clientWork(server)))
       .absolve
       .timeout(5.seconds)
 

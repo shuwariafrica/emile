@@ -18,7 +18,7 @@ package emile
 import java.net.StandardSocketOptions
 import scala.concurrent.duration.DurationInt
 
-import boilerplate.effect.EffIO
+import boilerplate.effect.Eff
 import cats.arrow.FunctionK
 import cats.effect.IO
 import fs2.Chunk
@@ -32,7 +32,7 @@ import com.comcast.ip4s.SocketAddress
 
 /** fs2-io interop: adapt emile's typed-error [[TCPSocket]] / [[TCPServer]] handles to fs2's
   * `Socket[IO]` and `Stream[IO, Socket[IO]]`. The typed-to-Throwable projection happens through
-  * `EffIO.absolve` - the deliberate, lossless relaxation point for code that consumes fs2's
+  * `Eff.absolve` - the deliberate, lossless relaxation point for code that consumes fs2's
   * `Throwable`-channel `Socket[F]` shape (`EmileError <: Exception`, so the value carried into the
   * channel is the same instance, recoverable / matchable).
   */
@@ -49,12 +49,12 @@ object Fs2Interop:
       * fs2's own server side yields - matches `ServerSocket.accept`.
       */
     def acceptFs2: Stream[IO, Fs2Socket[IO]] =
-      server.accepted.translate(absolveIoK).flatMap(connection => Stream.resource(connection.mapK(absolveIoK)).map(_.asFs2))
+      server.accepted.translate(absolveIoK).flatMap(connection => Stream.resource(connection.absolve).map(_.asFs2))
 
   // Typed-error -> IO natural transformation; needed because Stream.translate takes a ~>, not absolve.
-  private val absolveIoK: FunctionK[EffIO.Of[EmileError.IO], IO] =
-    new FunctionK[EffIO.Of[EmileError.IO], IO]:
-      def apply[A](fa: EffIO[EmileError.IO, A]): IO[A] = fa.absolve
+  private val absolveIoK: FunctionK[Eff.Of[EmileError.IO], IO] =
+    new FunctionK[Eff.Of[EmileError.IO], IO]:
+      def apply[A](fa: Eff[EmileError.IO, A]): IO[A] = fa.absolve
 
   // The options the adapter bridges to a TCPSocket: setOption forwards to a setter, getOption reads
   // the live value through getsockopt.
@@ -105,7 +105,7 @@ object Fs2Interop:
        else IO.pure(None)) .asInstanceOf[IO[Option[A]]] // scalafix:ok DisableSyntax.asInstanceOf
 
     // getOption yields fs2's boxed java.lang.Boolean; the key match above guarantees the requested A.
-    private def readBoolOption(read: EmIO[EmileError.IO, Boolean]): IO[Option[java.lang.Boolean]] =
+    private def readBoolOption(read: Eff[EmileError.IO, Boolean]): IO[Option[java.lang.Boolean]] =
       read.absolve.map(v => Some(java.lang.Boolean.valueOf(v)))
 
     def setOption[A](key: SocketOption.Key[A], value: A): IO[Unit] =

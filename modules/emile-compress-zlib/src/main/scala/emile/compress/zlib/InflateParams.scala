@@ -21,12 +21,10 @@ import emile.compress.Budget
   * [[Budget]] every decompression must carry - the output-byte ceiling that guards against a
   * decompression bomb. Build through [[InflateParams$ InflateParams]].
   */
-final case class InflateParams private (framing: Framing, budget: Budget)
+final case class InflateParams private (framing: Framing, budget: Budget) derives CanEqual
 
 /** Factory for [[InflateParams]]. */
 object InflateParams:
 
   /** Expect `framing`, enforcing `budget` on the decompressed output. */
   def apply(framing: Framing, budget: Budget): InflateParams = new InflateParams(framing, budget)
-
-  given CanEqual[InflateParams, InflateParams] = CanEqual.derived

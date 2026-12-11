@@ -17,6 +17,10 @@ scmInfo := Some(
 
 Shuwari.organisationSettings
 
+// A forked native test binary faults on exit under heavy parallelism (ISSUES E4); four at a time is
+// the bound that has held across full runs.
+Global / concurrentRestrictions += Tags.limit(Tags.Test, 4)
+
 val emile =
   project
     .in(file("modules/emile"))
@@ -24,14 +28,17 @@ val emile =
     .settings(description := "Scala Native async I/O library backed by libuv, integrated with cats-effect.")
     .settings(commonSettings)
     .settings(publishSettings)
+    .settings(SNX.classified := true)
     .settings(libraryDependencies += Dependencies.`cats-effect`)
     .settings(libraryDependencies += Dependencies.`cats-core`)
     .settings(libraryDependencies += Dependencies.`fs2-core`)
     .settings(libraryDependencies += Dependencies.`ip4s-core`)
     .settings(libraryDependencies += Dependencies.`boilerplate`)
     .settings(libraryDependencies += Dependencies.`boilerplate-effect`)
+    .settings(libraryDependencies += Dependencies.`boilerplate-fs2`)
     .settings(libraryDependencies += Dependencies.`munit` % Test)
     .settings(libraryDependencies += Dependencies.`munit-cats-effect` % Test)
+    .settings(libraryDependencies += Dependencies.`boilerplate-testkit` % Test)
     .settings(nativeSettings)
 
 val `emile-fs2` =
@@ -42,6 +49,7 @@ val `emile-fs2` =
     .settings(description := "fs2-networking interop for emile: TCPSocket/TCPServer adapters to fs2.io.net.Socket.")
     .settings(commonSettings)
     .settings(publishSettings)
+    .settings(SNX.classified := true)
     .settings(libraryDependencies += Dependencies.`fs2-io`)
     .settings(libraryDependencies += Dependencies.`munit` % Test)
     .settings(libraryDependencies += Dependencies.`munit-cats-effect` % Test)
@@ -69,6 +77,7 @@ val `emile-compress` =
     .settings(description := "Streaming-compression core for emile: the CompressError DNA, the Budget bomb guard, and shared value types.")
     .settings(commonSettings)
     .settings(publishSettings)
+    .settings(SNX.classified := true)
     .settings(libraryDependencies += Dependencies.`munit` % Test)
     .settings(libraryDependencies += Dependencies.`munit-cats-effect` % Test)
     .settings(compressNativeSettings)
@@ -81,6 +90,7 @@ val `emile-compress-zlib` =
     .settings(description := "DEFLATE/zlib/gzip and raw-deflate streaming for emile, over vendored zlib-ng (Zlib licence).")
     .settings(commonSettings)
     .settings(publishSettings)
+    .settings(SNX.classified := true)
     .settings(libraryDependencies += Dependencies.`munit` % Test)
     .settings(libraryDependencies += Dependencies.`munit-cats-effect` % Test)
     .settings(compressNativeSettings)
@@ -96,6 +106,7 @@ val `emile-compress-brotli` =
     .settings(description := "Brotli streaming compression for emile, over vendored brotli (MIT licence).")
     .settings(commonSettings)
     .settings(publishSettings)
+    .settings(SNX.classified := true)
     .settings(libraryDependencies += Dependencies.`munit` % Test)
     .settings(libraryDependencies += Dependencies.`munit-cats-effect` % Test)
     .settings(compressNativeSettings)
@@ -110,6 +121,7 @@ val `emile-compress-zstd` =
     .settings(description := "Zstandard streaming compression for emile, over vendored single-threaded zstd (BSD-3-Clause).")
     .settings(commonSettings)
     .settings(publishSettings)
+    .settings(SNX.classified := true)
     .settings(libraryDependencies += Dependencies.`munit` % Test)
     .settings(libraryDependencies += Dependencies.`munit-cats-effect` % Test)
     .settings(compressNativeSettings)
@@ -130,6 +142,43 @@ val `emile-compress-tests` =
     .settings(SNX.libraries += EmileCompressNative.zlibNg % Test)
     .settings(SNX.libraries += EmileCompressNative.brotli % Test)
     .settings(SNX.libraries += EmileCompressNative.zstd % Test)
+
+// Compiles the SHARED sources - main and test - against a STUB arm and nothing else, so a shared
+// source that names a platform-resident declaration no arm is obliged to provide fails here rather
+// than on the platform that lacks it. Off the aggregate, never linked, run, or published: its whole
+// product is the compile.
+val `emile-contract` =
+  project
+    .in(file("modules/emile-contract"))
+    .enablePlugins(SNXPlugin, EmileNativeBuild)
+    .settings(description := "The platform contract emile's shared sources compile against, as a stub arm (off-aggregate; compile only).")
+    .settings(commonSettings)
+    .settings(publish / skip := true)
+    .settings(libraryDependencies += Dependencies.`cats-effect`)
+    .settings(libraryDependencies += Dependencies.`cats-core`)
+    .settings(libraryDependencies += Dependencies.`fs2-core`)
+    .settings(libraryDependencies += Dependencies.`ip4s-core`)
+    .settings(libraryDependencies += Dependencies.`boilerplate`)
+    .settings(libraryDependencies += Dependencies.`boilerplate-effect`)
+    .settings(libraryDependencies += Dependencies.`boilerplate-fs2`)
+    .settings(libraryDependencies += Dependencies.`munit` % Test)
+    .settings(libraryDependencies += Dependencies.`munit-cats-effect` % Test)
+    .settings(libraryDependencies += Dependencies.`boilerplate-testkit` % Test)
+    .settings(nativeSettings)
+    // Replaces sbt-snx's per-platform injection rather than adding to it: the point is that no arm's
+    // sources are present. Resources go too - the shipped C is an arm's, and nothing here links.
+    .settings(
+      Compile / unmanagedSourceDirectories := Seq(
+        (emile / Compile / sourceDirectory).value / "scala",
+        (Compile / sourceDirectory).value / "scala"
+      ),
+      Test / unmanagedSourceDirectories := Seq(
+        (emile / Test / sourceDirectory).value / "scala",
+        (Test / sourceDirectory).value / "scala"
+      ),
+      Compile / unmanagedResourceDirectories := Nil,
+      Test / unmanagedResourceDirectories := Nil
+    )
 
 val `emile-root` =
   project
@@ -192,5 +241,18 @@ def publishSettings: Seq[Setting[?]] = Seq(
   }
 )
 
-addCommandAlias("format", "scalafixAll; scalafmtAll; scalafmtSbt; headerCreateAll")
-addCommandAlias("check", "scalafixAll --check; scalafmtCheckAll; scalafmtSbtCheck; headerCheckAll")
+// Two projects are off the aggregate, so their own tasks are named: the aggregate-wide ones never
+// reach them. `emile-stress` owns its sources, so it gets scalafix too; the contract project does
+// not, since scalafix there would rewrite the shared sources it borrows from emile - which emile's
+// own run already covers.
+addCommandAlias(
+  "format",
+  "scalafixAll; scalafmtAll; scalafmtSbt; headerCreateAll; emile-stress/scalafixAll; emile-stress/scalafmtAll; " +
+    "emile-stress/headerCreateAll; emile-contract/scalafmtAll; emile-contract/headerCreateAll"
+)
+addCommandAlias(
+  "check",
+  "scalafixAll --check; scalafmtCheckAll; scalafmtSbtCheck; headerCheckAll; emile-stress/scalafixAll --check; " +
+    "emile-stress/scalafmtCheckAll; emile-stress/headerCheckAll; emile-contract/scalafmtCheckAll; " +
+    "emile-contract/headerCheckAll; emile-contract/Test/compile"
+)

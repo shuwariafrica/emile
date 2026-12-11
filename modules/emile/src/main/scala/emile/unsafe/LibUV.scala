@@ -17,22 +17,18 @@ package emile.unsafe
 
 import scala.scalanative.unsafe.*
 
-/** emile's libuv FFI surface (libuv >= 1.51): constants, callback-pointer aliases, and -
-  * re-exported from [[LibUVExtern]] - the `@extern` bindings, all reached as `LibUV.*`. The split
-  * exists because a Scala Native `@extern` object admits only `extern` declarations. Linkage is
-  * build-wired; no `@link`.
-  */
+// emile's libuv FFI surface (libuv >= 1.51): constants, callback-pointer aliases, and - re-exported from
+// `LibUVExtern` - the `@extern` bindings, all reached as `LibUV.*`. The split exists because a Scala Native
+// `@extern` object admits only `extern` declarations. Linkage is build-wired; no `@link`.
 private[emile] object LibUV:
 
-  /** `uv_buf_t`. */
-  type Buf = CStruct2[Ptr[Byte], CSize]
+  type Buf = LibUVLayout.Buf
 
-  /** `uv_timespec_t` - `long`-based seconds and nanoseconds (LP64 today, ILP32 width-sensitive). */
-  type Timespec = CStruct2[CLong, CLong]
+  type Timespec = LibUVLayout.Timespec
 
-  /** `uv_stat_t`, all sixteen fields: twelve `uint64_t` (`_8` is `st_size`) then the atime, mtime,
-    * ctime, and birthtime [[Timespec]]s (`.at13`..`.at16`).
-    */
+  // `uv_stat_t`, all sixteen fields: twelve `uint64_t` (`_8` is `st_size`) then the atime, mtime, ctime, and
+  // birthtime `Timespec`s (`.at13`..`.at16`). Written in terms of `Timespec` and never flattened to `CLong`
+  // fields: the tail's width is what differs per platform, and the struct's total size differs with it.
   type Stat = CStruct16[
     CUnsignedLongLong,
     CUnsignedLongLong,
@@ -52,9 +48,8 @@ private[emile] object LibUV:
     Timespec
   ]
 
-  /** The leading eight `uint64_t` fields of `uv_statfs_t` (`f_type` .. `f_frsize`); the
-    * `f_spare[3]` tail is unread.
-    */
+  // The leading eight `uint64_t` fields of `uv_statfs_t` (`f_type` .. `f_frsize`); the `f_spare[3]` tail is
+  // unread.
   type Statfs = CStruct8[
     CUnsignedLongLong,
     CUnsignedLongLong,
@@ -66,19 +61,15 @@ private[emile] object LibUV:
     CUnsignedLongLong
   ]
 
-  /** `uv_dirent_t`: a strdup'd `name` (freed by `uv_fs_req_cleanup`) and a `uv_dirent_type_t`
-    * ordinal.
-    */
+  // `uv_dirent_t`: a strdup'd `name` (freed by `uv_fs_req_cleanup`) and a `uv_dirent_type_t` ordinal.
   type Dirent = CStruct2[CString, CInt]
 
-  /** The prefix of `uv_dir_t` the readdir protocol writes: the caller-owned `dirents` array and its
-    * capacity `nentries`, both set before every `uv_fs_readdir`.
-    */
+  // The prefix of `uv_dir_t` the readdir protocol writes: the caller-owned `dirents` array and its capacity
+  // `nentries`, both set before every `uv_fs_readdir`.
   type Dir = CStruct2[Ptr[Dirent], CSize]
 
-  /** `uv_interface_address_t` (80 bytes): name, the 6-byte hardware address then its alignment pad,
-    * `is_internal`, and the address and netmask `sockaddr` unions (`.at5` / `.at6`).
-    */
+  // `uv_interface_address_t` (80 bytes): name, the 6-byte hardware address then its alignment pad,
+  // `is_internal`, and the address and netmask `sockaddr` unions (`.at5` / `.at6`).
   type IfAddr = CStruct6[
     Ptr[Byte],
     CArray[Byte, Nat._6],
@@ -90,7 +81,7 @@ private[emile] object LibUV:
 
   type AllocCB = CFuncPtr3[Ptr[Byte], CSize, Ptr[Buf], Unit]
   type ReadCB = CFuncPtr3[Ptr[Byte], CSSize, Ptr[Buf], Unit]
-  // uv_udp_recv_cb: (handle, nread, buf, sockaddr* addr, flags). addr is NULL on the drained /
+  // uv_udp_recv_cb: (handle, nread, buf, sockaddr* addr, flags). addr is NULL on the drained
   // recvmmsg-free sentinels and non-NULL for a real datagram (an empty one included).
   type UDPRecvCB = CFuncPtr5[Ptr[Byte], CSSize, Ptr[Buf], Ptr[Byte], CUnsignedInt, Unit]
   type UDPSendCB = CFuncPtr2[Ptr[Byte], CInt, Unit]
@@ -116,27 +107,12 @@ private[emile] object LibUV:
   // term_signal the terminating signal; they are mutually exclusive (one is zero).
   type ExitCB = CFuncPtr3[Ptr[Byte], CLongLong, CInt, Unit]
 
-  /** `uv_stdio_container_t`: `flags` at offset 0, the `union { uv_stream_t* stream; int fd; }` at
-    * offset 8. A create-pipe slot sets `_2` to the parent `uv_pipe_t`; an inherit-fd slot writes
-    * the int into the union's low bytes by reinterpreting `_2` as `Ptr[CInt]`.
-    */
+  // `uv_stdio_container_t`: `flags` at offset 0, the `union { uv_stream_t* stream; int fd; }` at offset 8. A
+  // create-pipe slot sets `_2` to the parent `uv_pipe_t`; an inherit-fd slot writes the int into the union's
+  // low bytes by reinterpreting `_2` as `Ptr[CInt]`.
   type StdioContainer = CStruct2[CInt, Ptr[Byte]]
 
-  /** `uv_process_options_t`, field-for-field (64 bytes, every field naturally aligned on x86_64
-    * LP64): exit_cb, file, args, env, cwd, flags, stdio_count, stdio, uid, gid.
-    */
-  type ProcessOptions = CStruct10[
-    ExitCB,
-    CString,
-    Ptr[CString],
-    Ptr[CString],
-    CString,
-    CUnsignedInt,
-    CInt,
-    Ptr[StdioContainer],
-    CUnsignedInt,
-    CUnsignedInt
-  ]
+  type ProcessOptions = LibUVLayout.ProcessOptions
 
   // uv_handle_type ordinals (for uv_handle_size, and the values uv_guess_handle returns).
   inline val UV_ASYNC = 1
@@ -179,15 +155,14 @@ private[emile] object LibUV:
   inline val UV_LEAVE_GROUP = 0
   inline val UV_JOIN_GROUP = 1
 
-  // uv_run_mode.
-  inline val UV_RUN_ONCE = 1
+  // uv_run_mode. The waiting modes are left out: uv_run is never asked to wait.
   inline val UV_RUN_NOWAIT = 2
 
   // uv_loop_option.
   inline val UV_LOOP_BLOCK_SIGNAL = 0
   inline val UV_LOOP_USE_IO_URING_SQPOLL = 2
 
-  // uv_poll_event. UV_READABLE / UV_WRITABLE double as the uv_pipe_chmod access flags.
+  // uv_poll_event.
   inline val UV_READABLE = 1
   inline val UV_WRITABLE = 2
   inline val UV_DISCONNECT = 4
@@ -234,7 +209,7 @@ private[emile] object LibUV:
 
 end LibUV
 
-/** Raw `@extern` libuv bindings; reached through [[LibUV]]. */
+// Raw `@extern` libuv bindings; reached through `LibUV`.
 @extern
 private[unsafe] object LibUVExtern:
 
@@ -243,9 +218,13 @@ private[unsafe] object LibUVExtern:
   def uv_loop_alive(loop: Ptr[Byte]): CInt = extern
   def uv_loop_configure(loop: Ptr[Byte], option: CInt, args: Any*): CInt = extern
   def uv_loop_size(): CSize = extern
-  // @blocking: UV_RUN_ONCE / DEFAULT block in epoll_wait; without it the SN GC cannot stop the
-  // worker thread for a collection.
-  @blocking def uv_run(loop: Ptr[Byte], mode: CInt): CInt = extern
+  // Never @blocking, and only ever asked not to wait (UV_RUN_NOWAIT). A callback libuv runs from
+  // inside a @blocking call re-enters the runtime through the lock a collection holds, which
+  // serialises every loop's callbacks, and runs while cats-effect counts the worker parked. The
+  // wait is LoopWait's.
+  def uv_run(loop: Ptr[Byte], mode: CInt): CInt = extern
+  def uv_backend_timeout(loop: Ptr[Byte]): CInt = extern
+  def uv_update_time(loop: Ptr[Byte]): Unit = extern
   def uv_walk(loop: Ptr[Byte], walkCb: LibUV.WalkCB, arg: Ptr[Byte]): Unit = extern
 
   def uv_handle_size(handleType: CInt): CSize = extern
@@ -313,14 +292,13 @@ private[unsafe] object LibUVExtern:
   ): CInt = extern
   def uv_pipe_getsockname(handle: Ptr[Byte], buffer: CString, size: Ptr[CSize]): CInt = extern
   def uv_pipe_getpeername(handle: Ptr[Byte], buffer: CString, size: Ptr[CSize]): CInt = extern
-  def uv_pipe_chmod(handle: Ptr[Byte], flags: CInt): CInt = extern
 
   def uv_poll_init(loop: Ptr[Byte], handle: Ptr[Byte], fd: CInt): CInt = extern
   def uv_poll_start(handle: Ptr[Byte], events: CInt, pollCb: LibUV.PollCB): CInt = extern
   def uv_poll_stop(handle: Ptr[Byte]): CInt = extern
 
   // uv_udp_t: the portable datagram handle. init_ex carries the UV_UDP_RECVMMSG flag for batched
-  // receive; try_send2 (1.50+) sends a whole batch through sendmmsg. The membership / multicast /
+  // receive; try_send2 (1.50+) sends a whole batch through sendmmsg. The membership / multicast
   // ttl setters take dotted / colon address strings, not sockaddrs.
   def uv_udp_init(loop: Ptr[Byte], handle: Ptr[Byte]): CInt = extern
   def uv_udp_init_ex(loop: Ptr[Byte], handle: Ptr[Byte], flags: CUnsignedInt): CInt = extern
@@ -373,8 +351,8 @@ private[unsafe] object LibUVExtern:
   def uv_signal_start(handle: Ptr[Byte], signalCb: LibUV.SignalCB, signum: CInt): CInt = extern
   def uv_signal_stop(handle: Ptr[Byte]): CInt = extern
 
-  // uv_process_t: uv_spawn forks and execs, returning the exec errno synchronously (exit_cb never fires
-  // on failure). uv_unref drops the handle's loop reference for a detached child; uv_process_kill /
+  // uv_process_t: uv_spawn forks and execs, returning a failed fork's or exec's error
+  // synchronously. uv_unref drops the handle's loop reference for a detached child; uv_process_kill
   // uv_kill send a signal by handle / pid; uv_disable_stdio_inheritance is a best-effort CLOEXEC sweep.
   def uv_spawn(loop: Ptr[Byte], handle: Ptr[Byte], options: Ptr[LibUV.ProcessOptions]): CInt = extern
   def uv_process_kill(handle: Ptr[Byte], signum: CInt): CInt = extern
@@ -545,12 +523,16 @@ private[unsafe] object LibUVExtern:
   def uv_socketpair(`type`: CInt, protocol: CInt, socketVector: Ptr[CInt], flags0: CInt, flags1: CInt): CInt = extern
   def uv_pipe_open(handle: Ptr[Byte], file: CInt): CInt = extern
 
+  // Adopts an existing socket descriptor into a uv_tcp_t; the descriptor's ownership passes to the
+  // handle, which closes it.
+  def uv_tcp_open(handle: Ptr[Byte], sock: CInt): CInt = extern
+
   def uv_ip4_addr(ip: CString, port: CInt, addr: Ptr[Byte]): CInt = extern
   def uv_ip6_addr(ip: CString, port: CInt, addr: Ptr[Byte]): CInt = extern
   def uv_ip4_name(src: Ptr[Byte], dst: CString, size: CSize): CInt = extern
   def uv_ip6_name(src: Ptr[Byte], dst: CString, size: CSize): CInt = extern
 
-  // System memory queries. free / total return 0 when unknown; constrained returns 0 (no limit /
+  // System memory queries. free / total return 0 when unknown; constrained returns 0 (no limit
   // unknown) or UINT64_MAX (a limiting mechanism exists but no limit is set); available equals free
   // when unconstrained.
   def uv_get_free_memory(): CUnsignedLongLong = extern

@@ -19,7 +19,7 @@ import com.comcast.ip4s.Hostname
 import com.comcast.ip4s.IpAddress
 import com.comcast.ip4s.Port
 
-// Covers [[DNS]]: forward and reverse resolution of the loopback host, which the platform resolver
+// Covers `DNS`: forward and reverse resolution of the loopback host, which the platform resolver
 // answers locally without a network.
 final class DNSSpec extends EmileSuite:
 
@@ -43,7 +43,7 @@ final class DNSSpec extends EmileSuite:
 
   test("resolve of a nonexistent host fails with UnknownHost") {
     val invalid = Hostname.fromString("nonexistent.invalid").get
-    DNS.resolve(invalid, Port.fromInt(0).get).either.map {
+    DNS.resolve(invalid, Port.fromInt(0).get).either.absolve.map {
       case Left(EmileError.DNS.UnknownHost(host)) => assertEquals(host, "nonexistent.invalid")
       case other => fail(s"expected UnknownHost, got: $other")
     }

@@ -23,8 +23,8 @@ import cats.effect.IO
 import emile.EmileSuite
 import emile.LibUVPollingSystem
 
-// Covers [[LiveHandle]]: the guard runs the thunk while the handle is live, short-circuits to the
-// closed value once [[LiveHandle.closeOnOwner]] has freed it, and treats a repeated close as a
+// Covers `LiveHandle`: the guard runs the thunk while the handle is live, short-circuits to the
+// closed value once `LiveHandle.closeOnOwner` has freed it, and treats a repeated close as a
 // no-op.
 final class LiveHandleSpec extends EmileSuite:
 

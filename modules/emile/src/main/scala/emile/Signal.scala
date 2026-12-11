@@ -15,10 +15,11 @@
  */
 package emile
 
-import boilerplate.effect.EffIO
+import boilerplate.effect.Eff
+import boilerplate.stream.EffStream
 import fs2.Stream
 
-/** Subscriptions to POSIX process signals. A per-runtime supervisor installs a handler for a signal
+/** Subscriptions to process signals. A per-runtime supervisor installs a handler for a signal
   * number the first time it is watched and broadcasts every delivery to every subscriber, so
   * concurrent watches of the same signal never race; when the last subscriber for a signal leaves,
   * the handler is removed and the signal's prior disposition restored.
@@ -29,12 +30,16 @@ object Signal:
   /** A stream emitting `Unit` on each delivery of `signum` to the process.
     *
     * The error type is `Nothing`: a watch yields no recoverable typed error. A failure to install
-    * the handler - no libuv runtime, an allocation failure, or an uncatchable signal - is a runtime
-    * defect on the cats-effect `Throwable` channel, never a value on this stream.
+    * the handler - no libuv runtime, or an allocation failure - is a runtime defect on the
+    * cats-effect `Throwable` channel, never a value on this stream.
     */
-  def watch(signum: SignalNumber): EmStream[Nothing, Unit] =
-    Stream.eval(LibUVPollingSystem.currentSupervisor).flatMap(_.subscribe(signum)).translate(EffIO.liftK)
+  def watch(signum: CatchableSignal): EffStream[Nothing, Unit] =
+    Stream.eval(LibUVPollingSystem.currentSupervisor).flatMap(_.subscribe(signum))
 
-  /** A stream emitting on each `SIGINT` or `SIGTERM` - the conventional shutdown signals. */
-  val termination: EmStream[Nothing, Unit] =
-    watch(SignalNumber.SIGINT).merge(watch(SignalNumber.SIGTERM))
+  /** A stream emitting on each of the platform's termination signals - `SIGINT` and `SIGTERM` on
+    * Linux.
+    */
+  val termination: EffStream[Nothing, Unit] =
+    Stream.emits(SignalNumber.termination).covary[Eff.Of[Nothing]].map(watch).parJoinUnbounded
+
+end Signal

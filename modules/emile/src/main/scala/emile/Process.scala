@@ -19,7 +19,6 @@ import java.nio.file.Path
 import scala.collection.mutable.ListBuffer
 import scala.concurrent.duration.*
 import scala.scalanative.libc.stdlib
-import scala.scalanative.posix.signal
 import scala.scalanative.runtime.Intrinsics
 import scala.scalanative.runtime.fromRawPtr
 import scala.scalanative.unsafe.*
@@ -27,10 +26,12 @@ import scala.scalanative.unsigned.*
 import scala.util.boundary
 
 import boilerplate.Slice
-import boilerplate.effect.EffIO
+import boilerplate.effect.Eff
+import boilerplate.effect.EffResource
 import boilerplate.nullable.*
+import boilerplate.stream.EffPipe
+import boilerplate.stream.EffStream
 import cats.effect.IO
-import cats.effect.Resource
 
 import emile.unsafe.CallbackBridge
 import emile.unsafe.LibUV
@@ -65,9 +66,10 @@ object StdioState:
 private[emile] enum Stdio derives CanEqual:
   case Piped, Inherited, Ignored
 
-/** The direction of an extra piped descriptor, from the child's perspective: [[Read]] means the
-  * child reads and the parent writes, [[Write]] means the child writes and the parent reads,
-  * [[Duplex]] both. Used in [[ExtraFd.Piped]].
+/** The direction of an extra piped descriptor, from the child's perspective:
+  * [[PipeDirection.Read Read]] means the child reads and the parent writes,
+  * [[PipeDirection.Write Write]] means the child writes and the parent reads,
+  * [[PipeDirection.Duplex Duplex]] both. Used in [[ExtraFd.Piped]].
   */
 enum PipeDirection derives CanEqual:
   case Read, Write, Duplex
@@ -88,9 +90,9 @@ enum ExtraFd derives CanEqual:
     */
   case InheritFd(fd: Int)
 
-/** The child's environment. libuv has no merge, so [[Extend]] merges the parent environment
-  * emile-side at spawn time; [[Replace]] hands the child exactly the given variables and nothing
-  * else.
+/** The child's environment. libuv has no merge, so [[Env.Extend Extend]] merges the parent's own
+  * environment, read at spawn time, emile-side; [[Env.Replace Replace]] hands the child exactly the
+  * given variables and nothing else.
   */
 enum Env derives CanEqual:
 
@@ -105,36 +107,6 @@ enum Env derives CanEqual:
     */
   case Extend(overrides: Map[String, String])
 
-/** The policy applied to a still-running child when a [[Process]] resource releases. The parent
-  * always awaits the child's reaping before the handle is closed, so a reaped child never lingers
-  * as a zombie - except where [[Term]]'s grace elapses without the child exiting.
-  */
-enum OnExit derives CanEqual:
-
-  /** Wait for the child to exit on its own - no signal is sent, so release blocks until it does. */
-  case Await
-
-  /** Send `SIGKILL` and await the reaping. */
-  case Kill
-
-  /** Send `SIGTERM` and await the reaping for up to `grace`; if the child outlives the grace it
-    * keeps running and, once the handle closes, is reaped only when the parent process exits.
-    */
-  case Term(grace: FiniteDuration)
-
-  /** Send `SIGTERM`, await the reaping for up to `grace`, then `SIGKILL` and await it if the child
-    * is still alive - the terminate-then-force ladder, and the [[ProcessConfig]] default.
-    */
-  case TermThenKill(grace: FiniteDuration)
-end OnExit
-
-/** How a child ended: [[Exited]] with its 0-255 status code, or [[Signaled]] by the signal that
-  * terminated it. The two are mutually exclusive, mirroring the single `exit_cb` invocation.
-  */
-enum ExitStatus derives CanEqual:
-  case Exited(code: Int)
-  case Signaled(signal: SignalNumber)
-
 /** A detached child - spawned into its own session and unreferenced from the loop, so it outlives
   * the runtime. It exposes only its [[Detached.pid]] and [[Detached.kill]]; there is no stdio and
   * no supervision scope. Operations are on [[Detached$ Detached]].
@@ -144,19 +116,25 @@ opaque type Detached = Int
 /** The identifier and signalling of a [[Detached]] child. */
 object Detached:
 
-  given CanEqual[Detached, Detached] = CanEqual.derived
+  export ProcessPlatform.*
+
+  given canEqual: CanEqual[Detached, Detached] = CanEqual.derived
 
   private[emile] inline def wrap(pid: Int): Detached = pid
 
   extension (detached: Detached)
     /** The child's process id. */
-    def pid: Int = detached
+    def pid: Pid = Pid.trusted(detached)
 
-    /** Send `signal` to the child by pid. `ESRCH` (the child has exited and been reaped) maps to
-      * [[EmileError.IO.AlreadyClosed]]. Since it signals by pid, a pid the kernel has recycled
-      * could in principle be signalled instead - inherent to detached, best-effort signalling.
+    /** Terminate the child unconditionally and immediately - `SIGKILL` here, and the platform's own
+      * forced termination elsewhere. `ESRCH` (the child has exited and been reaped) maps to
+      * [[EmileError.IO.AlreadyClosed]]. Since it acts by pid, a pid the kernel has recycled could
+      * in principle be terminated instead - inherent to detached, best-effort signalling.
       */
-    def kill(signal: SignalNumber): EmIO[EmileError.IO, Unit] = Process.killDetached(detached, signal)
+    def kill: Eff[EmileError.IO, Unit] = ProcessPlatform.forceKillDetached(detached)
+
+  private[emile] def rawPid(detached: Detached): Int = detached
+end Detached
 
 /** A description of a child process to spawn: the executable, its arguments, environment, working
   * directory, credentials, stdio wiring, and the release policy. Immutable; the phantom parameters
@@ -172,7 +150,7 @@ final class ProcessConfig[I <: StdioState, O <: StdioState, E <: StdioState] pri
   private[emile] val stderrState: Stdio,
   private[emile] val envSetting: Env,
   private[emile] val cwdPath: Option[Path],
-  private[emile] val creds: Option[(Int, Int)],
+  private[emile] val creds: Option[(Long, Long)],
   private[emile] val exitPolicy: OnExit,
   private[emile] val extraFdList: List[ExtraFd]
 )
@@ -184,13 +162,11 @@ final class ProcessConfig[I <: StdioState, O <: StdioState, E <: StdioState] pri
   */
 object ProcessConfig:
 
-  // The default terminate-then-force grace. A middle ground: long enough for an orderly child to
-  // clean up on SIGTERM, short enough that a stuck child does not stall a resource release for long.
-  private val DefaultGrace: FiniteDuration = 5.seconds
+  export ProcessPlatform.*
 
   /** A config for `file` with `args` (the arguments after `argv(0)`), all three streams piped. */
   def apply(file: String, args: List[String]): ProcessConfig[StdioState.Piped, StdioState.Piped, StdioState.Piped] =
-    new ProcessConfig(file, args, Stdio.Piped, Stdio.Piped, Stdio.Piped, Env.Inherit, None, None, OnExit.TermThenKill(DefaultGrace), Nil)
+    new ProcessConfig(file, args, Stdio.Piped, Stdio.Piped, Stdio.Piped, Env.Inherit, None, None, ProcessPlatform.defaultExitPolicy, Nil)
 
   /** A config for `file` with the arguments given as varargs rather than a list; otherwise as the
     * list-taking constructor.
@@ -198,141 +174,56 @@ object ProcessConfig:
   def apply(file: String, args: String*): ProcessConfig[StdioState.Piped, StdioState.Piped, StdioState.Piped] =
     apply(file, args.toList)
 
+  // scalafix:off DisableSyntax.defaultArgs
+  // Every transition below differs from `c` in exactly one field, and spelling all ten positionally
+  // at each of them is where a mis-ordered argument hides. Default arguments are barred from the
+  // public surface, not from an implementation-private helper like this one.
+  private[emile] def replace[I <: StdioState, O <: StdioState, E <: StdioState, I2 <: StdioState, O2 <: StdioState, E2 <: StdioState](
+    c: ProcessConfig[I, O, E]
+  )(
+    stdin: Stdio = c.stdinState,
+    stdout: Stdio = c.stdoutState,
+    stderr: Stdio = c.stderrState,
+    env: Env = c.envSetting,
+    cwd: Option[Path] = c.cwdPath,
+    creds: Option[(Long, Long)] = c.creds,
+    exitPolicy: OnExit = c.exitPolicy,
+    extraFds: List[ExtraFd] = c.extraFdList
+  ): ProcessConfig[I2, O2, E2] =
+    new ProcessConfig(c.file, c.args, stdin, stdout, stderr, env, cwd, creds, exitPolicy, extraFds)
+  // scalafix:on DisableSyntax.defaultArgs
+
   extension [I <: StdioState, O <: StdioState, E <: StdioState](c: ProcessConfig[I, O, E])
 
     /** Inherit the parent's standard input rather than piping it. */
-    def inheritStdin: ProcessConfig[StdioState.Inherited, O, E] =
-      new ProcessConfig(
-        c.file,
-        c.args,
-        Stdio.Inherited,
-        c.stdoutState,
-        c.stderrState,
-        c.envSetting,
-        c.cwdPath,
-        c.creds,
-        c.exitPolicy,
-        c.extraFdList
-      )
+    def inheritStdin: ProcessConfig[StdioState.Inherited, O, E] = replace(c)(stdin = Stdio.Inherited)
 
     /** Redirect the child's standard input to `/dev/null`. */
-    def ignoreStdin: ProcessConfig[StdioState.Ignored, O, E] =
-      new ProcessConfig(
-        c.file,
-        c.args,
-        Stdio.Ignored,
-        c.stdoutState,
-        c.stderrState,
-        c.envSetting,
-        c.cwdPath,
-        c.creds,
-        c.exitPolicy,
-        c.extraFdList
-      )
+    def ignoreStdin: ProcessConfig[StdioState.Ignored, O, E] = replace(c)(stdin = Stdio.Ignored)
 
     /** Inherit the parent's standard output rather than piping it. */
-    def inheritStdout: ProcessConfig[I, StdioState.Inherited, E] =
-      new ProcessConfig(
-        c.file,
-        c.args,
-        c.stdinState,
-        Stdio.Inherited,
-        c.stderrState,
-        c.envSetting,
-        c.cwdPath,
-        c.creds,
-        c.exitPolicy,
-        c.extraFdList
-      )
+    def inheritStdout: ProcessConfig[I, StdioState.Inherited, E] = replace(c)(stdout = Stdio.Inherited)
 
     /** Redirect the child's standard output to `/dev/null`. */
-    def ignoreStdout: ProcessConfig[I, StdioState.Ignored, E] =
-      new ProcessConfig(
-        c.file,
-        c.args,
-        c.stdinState,
-        Stdio.Ignored,
-        c.stderrState,
-        c.envSetting,
-        c.cwdPath,
-        c.creds,
-        c.exitPolicy,
-        c.extraFdList
-      )
+    def ignoreStdout: ProcessConfig[I, StdioState.Ignored, E] = replace(c)(stdout = Stdio.Ignored)
 
     /** Inherit the parent's standard error rather than piping it. */
-    def inheritStderr: ProcessConfig[I, O, StdioState.Inherited] =
-      new ProcessConfig(
-        c.file,
-        c.args,
-        c.stdinState,
-        c.stdoutState,
-        Stdio.Inherited,
-        c.envSetting,
-        c.cwdPath,
-        c.creds,
-        c.exitPolicy,
-        c.extraFdList
-      )
+    def inheritStderr: ProcessConfig[I, O, StdioState.Inherited] = replace(c)(stderr = Stdio.Inherited)
 
     /** Redirect the child's standard error to `/dev/null`. */
-    def ignoreStderr: ProcessConfig[I, O, StdioState.Ignored] =
-      new ProcessConfig(
-        c.file,
-        c.args,
-        c.stdinState,
-        c.stdoutState,
-        Stdio.Ignored,
-        c.envSetting,
-        c.cwdPath,
-        c.creds,
-        c.exitPolicy,
-        c.extraFdList
-      )
+    def ignoreStderr: ProcessConfig[I, O, StdioState.Ignored] = replace(c)(stderr = Stdio.Ignored)
 
     /** Set the child's [[Env environment]]. */
-    def env(env: Env): ProcessConfig[I, O, E] =
-      new ProcessConfig(c.file, c.args, c.stdinState, c.stdoutState, c.stderrState, env, c.cwdPath, c.creds, c.exitPolicy, c.extraFdList)
+    def env(env: Env): ProcessConfig[I, O, E] = replace(c)(env = env)
 
     /** Run the child with `path` as its working directory rather than inheriting the parent's. */
-    def cwd(path: Path): ProcessConfig[I, O, E] =
-      new ProcessConfig(
-        c.file,
-        c.args,
-        c.stdinState,
-        c.stdoutState,
-        c.stderrState,
-        c.envSetting,
-        Some(path),
-        c.creds,
-        c.exitPolicy,
-        c.extraFdList
-      )
-
-    /** Run the child as `uid` / `gid` (via `setuid` / `setgid`); requires the parent to have the
-      * privilege to switch. Values are the platform's numeric ids.
-      */
-    def credentials(uid: Int, gid: Int): ProcessConfig[I, O, E] =
-      new ProcessConfig(
-        c.file,
-        c.args,
-        c.stdinState,
-        c.stdoutState,
-        c.stderrState,
-        c.envSetting,
-        c.cwdPath,
-        Some((uid, gid)),
-        c.exitPolicy,
-        c.extraFdList
-      )
+    def cwd(path: Path): ProcessConfig[I, O, E] = replace(c)(cwd = Some(path))
 
     /** Set the resource-release [[OnExit]] policy. */
-    def onExit(policy: OnExit): ProcessConfig[I, O, E] =
-      new ProcessConfig(c.file, c.args, c.stdinState, c.stdoutState, c.stderrState, c.envSetting, c.cwdPath, c.creds, policy, c.extraFdList)
+    def onExit(policy: OnExit): ProcessConfig[I, O, E] = replace(c)(exitPolicy = policy)
 
     /** Set the [[ExtraFd extra descriptors]] beyond stdio, in ascending child-descriptor order. */
-    def extraFds(fds: List[ExtraFd]): ProcessConfig[I, O, E] =
-      new ProcessConfig(c.file, c.args, c.stdinState, c.stdoutState, c.stderrState, c.envSetting, c.cwdPath, c.creds, c.exitPolicy, fds)
+    def extraFds(fds: List[ExtraFd]): ProcessConfig[I, O, E] = replace(c)(extraFds = fds)
 
   end extension
 
@@ -347,7 +238,7 @@ opaque type ProcessInput = StreamState
 /** The write operations of a [[ProcessInput]]. */
 object ProcessInput:
 
-  given CanEqual[ProcessInput, ProcessInput] = CanEqual.derived
+  given canEqual: CanEqual[ProcessInput, ProcessInput] = CanEqual.derived
 
   private[emile] inline def wrap(state: StreamState): ProcessInput = state
 
@@ -356,15 +247,15 @@ object ProcessInput:
     /** Write `slice` to the child with no copy. The region is borrowed until the effect completes,
       * so do not mutate it while the write is in flight.
       */
-    def write(slice: Slice): EmIO[EmileError.IO, Unit] = StreamCore.writeSlice(input, slice)
+    def write(slice: Slice): Eff[EmileError.IO, Unit] = StreamCore.writeSlice(input, slice)
 
     /** A pipe writing every byte the source emits to the child, chunk-by-chunk. */
-    def writes: EmPipe[EmileError.IO, Byte, Nothing] = StreamCore.writes(input)
+    def writes: EffPipe[EmileError.IO, Byte, Nothing] = StreamCore.writes(input)
 
     /** Close this input, so the child reads end-of-file. Sequence it after your writes have
       * completed; a subsequent write fails with [[EmileError.IO.AlreadyClosed]]. Idempotent.
       */
-    def close: EmIO[EmileError.IO, Unit] = Process.closeInput(input)
+    def close: Eff[EmileError.IO, Unit] = Process.closeInput(input)
 end ProcessInput
 
 /** The parent's read end of a child output pipe - the child's standard output or error, or an extra
@@ -377,7 +268,7 @@ opaque type ProcessOutput = StreamState
 /** The read operations of a [[ProcessOutput]]. */
 object ProcessOutput:
 
-  given CanEqual[ProcessOutput, ProcessOutput] = CanEqual.derived
+  given canEqual: CanEqual[ProcessOutput, ProcessOutput] = CanEqual.derived
 
   private[emile] inline def wrap(state: StreamState): ProcessOutput = state
 
@@ -386,20 +277,20 @@ object ProcessOutput:
     /** A back-pressured byte stream over a persistent read, ending when the child closes the
       * stream.
       */
-    def reads: EmStream[EmileError.IO, Byte] = StreamCore.reads(output)
+    def reads: EffStream[EmileError.IO, Byte] = StreamCore.reads(output)
 
     /** Reads one chunk and hands `f` a borrowed [[boilerplate.Slice Slice]] over the receive
       * buffer, sparing a copy. The slice is valid only while `f` runs, so `f` must not retain it.
       * `None` at end of output.
       */
-    inline def read[E <: Throwable, A](f: Slice => EmIO[E, A]): EmIO[EmileError.IO | E, Option[A]] =
+    inline def read[E <: Throwable, A](f: Slice => Eff[E, A]): Eff[EmileError.IO | E, Option[A]] =
       StreamCore.readPtrOnce(output, f)
 
     /** Reads continuously, running `onChunk` inline on the owning loop thread with a borrowed
       * [[boilerplate.Slice Slice]] over each chunk until end of output. `onChunk` must neither
       * block nor retain its slice; a `Left(e)` stops the read early.
       */
-    inline def consume[E <: Throwable](onChunk: Slice => Either[E, Unit]): EmIO[EmileError.IO | E, Unit] =
+    inline def consume[E <: Throwable](onChunk: Slice => Either[E, Unit]): Eff[EmileError.IO | E, Unit] =
       StreamCore.consumeAll(output, onChunk)
   end extension
 end ProcessOutput
@@ -451,7 +342,9 @@ final private class ProcessState(
   */
 object Process:
 
-  given [I <: StdioState, O <: StdioState, E <: StdioState] => CanEqual[Process[I, O, E], Process[I, O, E]] = CanEqual.derived
+  export ProcessPlatform.*
+
+  given canEqual: [I <: StdioState, O <: StdioState, E <: StdioState] => CanEqual[Process[I, O, E], Process[I, O, E]] = CanEqual.derived
 
   /** Spawn `config`'s child on the current worker's loop. The process is a resource: on release the
     * config's [[OnExit]] policy is applied, the child is reaped, and the handle and every parent
@@ -459,8 +352,8 @@ object Process:
     * executable, `PermissionDenied` for a non-executable one.
     */
   def spawn[I <: StdioState, O <: StdioState, E <: StdioState](
-    config: ProcessConfig[I, O, E]): EmResource[EmileError.Spawn, Process[I, O, E]] =
-    Resource.make[EffIO.Of[EmileError.Spawn], Process[I, O, E]](acquireManaged(config))(p => EffIO.liftF(release(p)))
+    config: ProcessConfig[I, O, E]): EffResource[EmileError.Spawn, Process[I, O, E]] =
+    EffResource.make[EmileError.Spawn, Process[I, O, E]](acquireManaged(config))(p => release(p))
 
   /** Spawn `config`'s child detached: it runs in its own session, its loop reference is dropped so
     * the runtime need not stay alive for it, and only its [[Detached]] handle (pid and kill) is
@@ -468,7 +361,7 @@ object Process:
     * stream nothing would own - and any [[ExtraFd]] must be [[ExtraFd.InheritFd]], else this fails
     * with [[EmileError.Spawn.InvalidArgument]].
     */
-  def spawnDetached[I <: StdioState, O <: StdioState, E <: StdioState](config: ProcessConfig[I, O, E]): EmIO[EmileError.Spawn, Detached] =
+  def spawnDetached[I <: StdioState, O <: StdioState, E <: StdioState](config: ProcessConfig[I, O, E]): Eff[EmileError.Spawn, Detached] =
     acquireDetached(config)
 
   /** Set close-on-exec on every descriptor this process has already inherited, so descriptors
@@ -477,27 +370,28 @@ object Process:
     * prefer creating handed-off descriptors close-on-exec ([[ExtraFd.InheritFd]]) as the
     * load-bearing discipline.
     */
-  def disableStdioInheritance: EmIO[Nothing, Unit] = EffIO.suspend(LibUV.uv_disable_stdio_inheritance())
+  def disableStdioInheritance: Eff[Nothing, Unit] = Eff.suspend(LibUV.uv_disable_stdio_inheritance())
 
   extension [I <: StdioState, O <: StdioState, E <: StdioState](p: Process[I, O, E])
 
     /** The child's process id. */
-    def pid: Int = (p: ProcessState).pid
+    def pid: Pid = Pid.trusted((p: ProcessState).pid)
 
-    /** Send `signal` to the child. `ESRCH` (the child has exited and been reaped) maps to
+    /** Terminate the child unconditionally and immediately - `SIGKILL` here, and the platform's own
+      * forced termination elsewhere. `ESRCH` (the child has exited and been reaped) maps to
       * [[EmileError.IO.AlreadyClosed]].
       */
-    def kill(signal: SignalNumber): EmIO[EmileError.IO, Unit] = killEff(p, signal)
+    def kill: Eff[EmileError.IO, Unit] = ProcessPlatform.forceKill(p)
 
     /** The child's [[ExitStatus]], awaiting the exit if it has not yet happened. Independent of the
       * stdio streams - stream end and exit have no guaranteed order, so await each on its own.
       */
-    def status: EmIO[Nothing, ExitStatus] = statusEff(p)
+    def status: Eff[Nothing, ExitStatus] = statusEff(p)
 
     /** The child's [[ExitStatus]] if it has already exited, else `None` - the non-blocking poll of
       * [[status]], with no signalling syscall.
       */
-    def tryStatus: EmIO[Nothing, Option[ExitStatus]] = tryStatusEff(p)
+    def tryStatus: Eff[Nothing, Option[ExitStatus]] = tryStatusEff(p)
 
     /** The parent write end of the extra descriptor `childFd`, if that descriptor is a piped one
       * the child reads ([[PipeDirection.Read]] or [[PipeDirection.Duplex]]); `None` otherwise. The
@@ -532,8 +426,8 @@ object Process:
 
   // Close a child input by reclaiming its parent pipe end - the descriptor closing sends the child
   // end-of-file. Idempotent through LiveHandle; the resource release then finds it already closed.
-  private[emile] def closeInput(state: StreamState): EmIO[EmileError.IO, Unit] =
-    EffIO.attempt(LiveHandle.closeOnOwner(state.live), EmileError.IO.Unexpected(_))
+  private[emile] def closeInput(state: StreamState): Eff[EmileError.IO, Unit] =
+    Eff.attempt(LiveHandle.closeOnOwner(state.live), EmileError.IO.Unexpected(_))
 
   private def extraInputOf(state: ProcessState, childFd: Int): Option[ProcessInput] =
     state.extras
@@ -547,32 +441,35 @@ object Process:
       .filter(e => e.direction == PipeDirection.Write || e.direction == PipeDirection.Duplex)
       .map(e => ProcessOutput.wrap(e.stream))
 
-  private def killEff(state: ProcessState, signum: SignalNumber): EmIO[EmileError.IO, Unit] =
-    EffIO.lift(Routing.onOwner(state.poller)(LiveHandle.tryUse(state.live, closedKill)(handle => doKill(handle, signum))))
+  private[emile] def killEff[I <: StdioState, O <: StdioState, E <: StdioState](
+    state: Process[I, O, E],
+    signum: SignalNumber
+  ): Eff[EmileError.IO, Unit] =
+    Eff.lift(Routing.onOwner(state.poller)(LiveHandle.tryUse(state.live, closedKill)(handle => doKill(handle, signum))))
 
   private def doKill(handle: Ptr[Byte], signum: SignalNumber): Either[EmileError.IO, Unit] =
     val rc = LibUV.uv_process_kill(handle, SignalNumber.unwrap(signum))
     if rc == 0 then Right(())
-    else if rc == ErrorCode.UV_ESRCH then Left(EmileError.IO.AlreadyClosed)
-    else Left(IOMapping.fromCode(rc))
+    else if rc == ErrorCode.ESRCH.value then Left(EmileError.IO.AlreadyClosed)
+    else Left(IOMapping.fromCode(ErrorCode(rc)))
 
   private val closedKill: Either[EmileError.IO, Unit] = Left(EmileError.IO.AlreadyClosed)
 
-  private[emile] def killDetached(pid: Int, signum: SignalNumber): EmIO[EmileError.IO, Unit] =
-    EffIO.delay {
+  private[emile] def killDetached(pid: Int, signum: SignalNumber): Eff[EmileError.IO, Unit] =
+    Eff.delay {
       val rc = LibUV.uv_kill(pid, SignalNumber.unwrap(signum))
       if rc == 0 then Right(())
-      else if rc == ErrorCode.UV_ESRCH then Left(EmileError.IO.AlreadyClosed)
-      else Left(IOMapping.fromCode(rc))
+      else if rc == ErrorCode.ESRCH.value then Left(EmileError.IO.AlreadyClosed)
+      else Left(IOMapping.fromCode(ErrorCode(rc)))
     }
 
-  private def statusEff(state: ProcessState): EmIO[Nothing, ExitStatus] = EffIO.liftF(awaitExit(state))
+  private def statusEff(state: ProcessState): Eff[Nothing, ExitStatus] = awaitExit(state)
 
-  private def tryStatusEff(state: ProcessState): EmIO[Nothing, Option[ExitStatus]] =
-    EffIO.liftF(Routing.onOwner(state.poller) {
+  private def tryStatusEff(state: ProcessState): Eff[Nothing, Option[ExitStatus]] =
+    Routing.onOwner(state.poller) {
       val current: ExitStatus | Null = state.exit.status
       current.option
-    })
+    }
 
   // Awaits the exit on the owning loop thread: complete immediately if the status is already recorded,
   // else register a waiter fired by exit_cb, removing it again if the fibre cancels.
@@ -593,29 +490,22 @@ object Process:
   // Resource release: apply the OnExit policy, then close every parent pipe end and the handle. The
   // handle close is unconditional - the policy path only governs how the child is brought to exit.
   private def release(state: ProcessState): IO[Unit] =
-    applyPolicy(state).flatMap(_ => closeAll(state))
+    ProcessPlatform.applyExitPolicy(state, state.exitPolicy).flatMap(_ => closeAll(state))
 
-  private def applyPolicy(state: ProcessState): IO[Unit] = state.exitPolicy match
-    case OnExit.Await => reap(state)
-    case OnExit.Kill => signalProcess(state, signal.SIGKILL).flatMap(_ => reap(state))
-    case OnExit.Term(grace) => signalProcess(state, signal.SIGTERM).flatMap(_ => reapWithin(state, grace))
-    case OnExit.TermThenKill(grace) =>
-      signalProcess(state, signal.SIGTERM).flatMap(_ =>
-        reapedWithin(state, grace).flatMap {
-          case true => IO.unit
-          case false => signalProcess(state, signal.SIGKILL).flatMap(_ => reap(state))
-        }
-      )
-
-  private def signalProcess(state: ProcessState, signum: Int): IO[Unit] =
+  // Send `signum` to the child, ignoring a child already gone - the step a platform's release ladder is built
+  // from. Signal numbers are the platform's own, so the ladder is too.
+  private[emile] def signalProcess(state: ProcessState, signum: Int): IO[Unit] =
     Routing.onOwner(state.poller)(LiveHandle.tryUse(state.live, ())(handle => LibUV.uv_process_kill(handle, signum): Unit))
 
-  private def reap(state: ProcessState): IO[Unit] = awaitExit(state).void
+  // Await the child's exit.
+  private[emile] def reap(state: ProcessState): IO[Unit] = awaitExit(state).void
 
-  private def reapWithin(state: ProcessState, grace: FiniteDuration): IO[Unit] =
+  // Await the child's exit, giving up quietly after `grace`.
+  private[emile] def reapWithin(state: ProcessState, grace: FiniteDuration): IO[Unit] =
     awaitExit(state).void.timeoutTo(grace, IO.unit)
 
-  private def reapedWithin(state: ProcessState, grace: FiniteDuration): IO[Boolean] =
+  // As `reapWithin`, reporting whether the child exited within `grace`.
+  private[emile] def reapedWithin(state: ProcessState, grace: FiniteDuration): IO[Boolean] =
     awaitExit(state).as(true).timeoutTo(grace, IO.pure(false))
 
   private def closeAll(state: ProcessState): IO[Unit] =
@@ -640,8 +530,8 @@ object Process:
         case _: ExtraFd.InheritFd => false
       }
 
-  private def acquireManaged(config: ProcessConfig[?, ?, ?]): EmIO[EmileError.Spawn, ProcessState] =
-    EffIO.lift(
+  private def acquireManaged(config: ProcessConfig[?, ?, ?]): Eff[EmileError.Spawn, ProcessState] =
+    Eff.lift(
       validate(config, detached = false) match
         case Some(error) => IO.pure(Left(error))
         case None =>
@@ -653,17 +543,21 @@ object Process:
           )
     )
 
-  private def acquireDetached(config: ProcessConfig[?, ?, ?]): EmIO[EmileError.Spawn, Detached] =
-    EffIO.lift(
+  private def acquireDetached(config: ProcessConfig[?, ?, ?]): Eff[EmileError.Spawn, Detached] =
+    Eff.lift(
       validate(config, detached = true) match
         case Some(error) => IO.pure(Left(error))
         case None =>
-          LibUVPollingSystem.currentPoller.flatMap(poller =>
-            Routing.onOwner(poller)(doSpawnDetached(poller, config)).flatMap {
-              case DetachedOutcome.Spawned(detached) => IO.pure(Right(detached))
-              case DetachedOutcome.Failed(error, pipes, process) => closeFailedHandles(poller, pipes, process).as(Left(error))
-            }
-          )
+          // Uncancelable from the spawn to the end of its outcome: a cancel between the two would
+          // lose the child's only handle, or leave a failed spawn's handles undisposed.
+          LibUVPollingSystem.currentPoller
+            .flatMap(poller =>
+              Routing.onOwner(poller)(doSpawnDetached(poller, config)).flatMap {
+                case DetachedOutcome.Spawned(detached) => IO.pure(Right(detached))
+                case DetachedOutcome.Failed(error, pipes, process) => closeFailedHandles(poller, pipes, process).as(Left(error))
+              }
+            )
+            .uncancelable
     )
 
   private enum ManagedOutcome:
@@ -696,7 +590,7 @@ object Process:
       case Left((error, handles)) => ManagedOutcome.Failed(error, handles, process)
       case Right(plan) =>
         val rc = Zone.acquire(z => marshalAndSpawn(poller, process, config, plan, detached = false, exitCb)(using z))
-        if rc < 0 then ManagedOutcome.Failed(SpawnMapping.fromCode(rc), plan.allHandles, process)
+        if rc < 0 then ManagedOutcome.Failed(SpawnMapping.fromCode(ErrorCode(rc)), plan.allHandles, process)
         else ManagedOutcome.Spawned(finishManaged(poller, process, config, plan))
 
   private def doSpawnDetached(poller: LibUVPoller, config: ProcessConfig[?, ?, ?]): DetachedOutcome =
@@ -705,7 +599,7 @@ object Process:
       case Left((error, handles)) => DetachedOutcome.Failed(error, handles, process)
       case Right(plan) =>
         val rc = Zone.acquire(z => marshalAndSpawn(poller, process, config, plan, detached = true, detachedExitCb)(using z))
-        if rc < 0 then DetachedOutcome.Failed(SpawnMapping.fromCode(rc), plan.allHandles, process)
+        if rc < 0 then DetachedOutcome.Failed(SpawnMapping.fromCode(ErrorCode(rc)), plan.allHandles, process)
         else
           CallbackBridge.store(poller, process, new DetachedExit(poller))
           LibUV.uv_unref(process)
@@ -721,7 +615,7 @@ object Process:
         val rc = LibUV.uv_pipe_init(poller.loop, handle, 0)
         if rc != 0 then
           stdlib.free(handle)
-          boundary.break(Left((SpawnMapping.fromCode(rc), created.toList)))
+          boundary.break(Left((SpawnMapping.fromCode(ErrorCode(rc)), created.toList)))
         (created += handle): Unit
         handle
       val stdinH: Ptr[Byte] | Null = if config.stdinState == Stdio.Piped then pipe() else null
@@ -783,7 +677,10 @@ object Process:
     val envPtr: Ptr[CString] = config.envSetting match
       case Env.Inherit => nullPtr[CString]
       case Env.Replace(vars) => buildEnv(vars)
-      case Env.Extend(overrides) => buildEnv(sys.env ++ overrides)
+      // The parent's environment is read here rather than from sys.env, which Scala Native fills
+      // once at startup: a variable removed since - as Systemd.listenFds removes the LISTEN_* set -
+      // would otherwise reappear in the child.
+      case Env.Extend(overrides) => buildEnv(ProcessPlatform.environment ++ overrides)
     val cwdC: CString = config.cwdPath.fold(nullPtr[CChar])(path => toCString(path.toString))
     val stdioCount = 3 + config.extraFdList.length
     val stdio = z.alloc(sizeof[LibUV.StdioContainer] * stdioCount.toCSize).asInstanceOf[Ptr[LibUV.StdioContainer]]
@@ -793,7 +690,7 @@ object Process:
     plan.extras.foreach(slot => setExtra(stdio, slot))
     val (uid, gid, credFlags) = config.creds match
       case Some((u, g)) => (u, g, LibUV.UV_PROCESS_SETUID | LibUV.UV_PROCESS_SETGID)
-      case None => (0, 0, 0)
+      case None => (0L, 0L, 0)
     val flags = credFlags | (if detached then LibUV.UV_PROCESS_DETACHED else 0)
     val opts = z.alloc(sizeof[LibUV.ProcessOptions]).asInstanceOf[Ptr[LibUV.ProcessOptions]]
     opts._1 = exitCallback
@@ -863,12 +760,29 @@ object Process:
     if handle == null then throw new OutOfMemoryError("emile: uv_pipe_t allocation failed")
     else handle
 
-  // On a spawn failure close every initialised parent pipe, then free the process handle. uv_spawn
-  // removes the handle from its loop queue on failure and never starts it, so a bare free is correct.
+  // On a spawn failure close every initialised parent pipe, then dispose of the process handle.
+  // uv_spawn's failure exits differ in what they leave (libuv process.c): a failure before the
+  // fork unlinks the handle from its loop, while a failed fork, or a failed exec in the child -
+  // the missing or non-executable file - leaves it linked. No error code tells them apart, so the
+  // loop is asked: a handle it still holds is closed like any other, and only one it has let go of
+  // is freed here. Freeing a linked handle leaves the loop's walk at shutdown reading freed memory.
   private def closeFailedHandles(poller: LibUVPoller, pipes: List[Ptr[Byte]], process: Ptr[Byte]): IO[Unit] =
     pipes
       .foldLeft(IO.unit)((io, handle) => io.flatMap(_ => Routing.closeHandle(poller, handle)))
-      .flatMap(_ => Routing.onOwner(poller)(stdlib.free(process)))
+      .flatMap(_ => Routing.onOwner(poller)(holds(poller.loop, process)))
+      .flatMap(linked => if linked then Routing.closeHandle(poller, process) else Routing.onOwner(poller)(stdlib.free(process)))
+
+  // Whether `handle` is on `loop`'s handle queue.
+  private def holds(loop: Ptr[Byte], handle: Ptr[Byte]): Boolean =
+    val search = stackalloc[CStruct2[Ptr[Byte], CInt]]()
+    search._1 = handle
+    search._2 = 0
+    LibUV.uv_walk(loop, holdsCb, search.asInstanceOf[Ptr[Byte]])
+    search._2 != 0
+
+  private val holdsCb: LibUV.WalkCB = (handle: Ptr[Byte], arg: Ptr[Byte]) =>
+    val search = arg.asInstanceOf[Ptr[CStruct2[Ptr[Byte], CInt]]]
+    if handle.toLong == search._1.toLong then search._2 = 1
 
   // exit_cb on the owning loop thread: record the child's status and fire every waiter. libuv has
   // already stopped the handle by now, so this never closes it - the resource release does.
@@ -877,15 +791,8 @@ object Process:
     exit.waiters.foreach(waiter => waiter(status))
     exit.waiters = Nil
 
-  // exit_status carries the 8-bit wait code and term_signal the terminating signal; they are mutually
-  // exclusive, so a non-zero signal means the child was signalled. wrap, not apply: waitpid always
-  // yields a valid signal number, and a throw must never cross the C callback boundary.
-  private def decodeStatus(exitStatus: Long, termSignal: Int): ExitStatus =
-    if termSignal != 0 then ExitStatus.Signaled(SignalNumber.wrap(termSignal))
-    else ExitStatus.Exited(exitStatus.toInt)
-
   private val exitCb: LibUV.ExitCB = (handle: Ptr[Byte], exitStatus: CLongLong, termSignal: CInt) =>
-    completeExit(CallbackBridge.load[ProcessExit](handle), decodeStatus(exitStatus, termSignal))
+    completeExit(CallbackBridge.load[ProcessExit](handle), ProcessPlatform.decodeStatus(exitStatus, termSignal))
 
   // A detached child self-closes on exit: libuv reaps it, then this frees the unreferenced handle.
   private val detachedExitCb: LibUV.ExitCB = (handle: Ptr[Byte], _: CLongLong, _: CInt) =>

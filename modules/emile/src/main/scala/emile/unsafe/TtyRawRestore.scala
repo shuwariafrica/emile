@@ -22,15 +22,13 @@ import scala.scalanative.posix.signal as posix
 import scala.scalanative.unsafe.*
 import scala.scalanative.unsigned.*
 
-/** The two non-Resource legs of a raw tty's crash-restore contract, and the process-wide single-raw
-  * guard they rest on. Only one tty may hold raw mode at a time (`uv_tty_reset_mode` restores a
-  * single process-global tty), so [[install]] takes the guard and returns false if it is already
-  * held; [[uninstall]] releases it. While held, two death modes the Resource release cannot cover
-  * are handled: the five fatal signals (their handlers run the async-signal-safe
-  * `uv_tty_reset_mode` then chain to the prior disposition and re-raise), and a non-signal hard
-  * exit (a shutdown hook runs `uv_tty_reset_mode` when the guard is held). Neither touches a signal
-  * a caller owns through [[emile.Signal$ Signal]]; orderly exit is the Resource release's job.
-  */
+// The two non-Resource legs of a raw tty's crash-restore contract, and the process-wide single-raw guard they
+// rest on. Only one tty may hold raw mode at a time (`uv_tty_reset_mode` restores a single process-global
+// tty), so `install` takes the guard and returns false if it is already held; `uninstall` releases it. While
+// held, two death modes the Resource release cannot cover are handled: the five fatal signals (their handlers
+// run the async-signal-safe `uv_tty_reset_mode` then chain to the prior disposition and re-raise), and a
+// non-signal hard exit (a shutdown hook runs `uv_tty_reset_mode` when the guard is held). Neither touches a
+// signal a caller owns through `Signal`; orderly exit is the Resource release's job.
 @scala.annotation.internal.sharable
 private[emile] object TtyRawRestore:
 
@@ -78,10 +76,9 @@ private[emile] object TtyRawRestore:
     if idx >= 0 then clib.signal(signum, saved(idx)): Unit
     clib.raise(signum): Unit
 
-  /** Take the single-raw guard and, if taken, install both non-Resource legs: the fatal-signal
-    * handlers (saving each prior disposition) and - on the first ever call - the shutdown hook.
-    * Returns false without touching either if a raw tty already holds the guard.
-    */
+  // Take the single-raw guard and, if taken, install both non-Resource legs: the fatal-signal handlers
+  // (saving each prior disposition) and - on the first ever call - the shutdown hook. Returns false without
+  // touching either if a raw tty already holds the guard.
   def install(): Boolean =
     if !active.compareAndSet(false, true) then false
     else
@@ -92,10 +89,9 @@ private[emile] object TtyRawRestore:
       ensureShutdownHook()
       true
 
-  /** Restore the fatal-signal handlers and release the guard - the orderly counterpart to
-    * [[install]], run from the raw Resource's release once the terminal is back to cooked mode. The
-    * shutdown hook stays registered but goes dormant, as the guard it reads is now released.
-    */
+  // Restore the fatal-signal handlers and release the guard - the orderly counterpart to `install`, run from
+  // the raw Resource's release once the terminal is back to cooked mode. The shutdown hook stays registered
+  // but goes dormant, as the guard it reads is now released.
   def uninstall(): Unit =
     var i = 0
     while i < Count do
@@ -107,9 +103,8 @@ private[emile] object TtyRawRestore:
     if hookInstalled.compareAndSet(false, true) then
       java.lang.Runtime.getRuntime.addShutdownHook(new Thread(() => restoreOnHardExit(), "emile-tty-raw-restore"))
 
-  /** Restore the terminal on a non-signal hard exit, but only while a raw window is open - the
-    * shutdown hook's body.
-    */
+  // Restore the terminal on a non-signal hard exit, but only while a raw window is open - the shutdown hook's
+  // body.
   private[emile] def restoreOnHardExit(): Unit =
     if active.get() then LibUV.uv_tty_reset_mode(): Unit
 

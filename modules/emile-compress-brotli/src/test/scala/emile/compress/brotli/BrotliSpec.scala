@@ -21,7 +21,6 @@ import fs2.Stream
 
 import emile.compress.Budget
 import emile.compress.CompressError
-import emile.widen
 
 // Round-trips both surfaces across several qualities and both presets, and exercises the budget
 // guard arms and the corrupt/truncated failures.
@@ -59,7 +58,6 @@ final class BrotliSpec extends munit.CatsEffectSuite:
       .flatMap(bytes =>
         Decoder
           .session(BrotliDecodeParams(Budget.unlimited))
-          .widen[CompressError]
           .use(session => session.update(Slice.of(bytes.toArray)))
           .absolve
       )

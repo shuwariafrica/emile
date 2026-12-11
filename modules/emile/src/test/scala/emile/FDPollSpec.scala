@@ -20,17 +20,17 @@ import scala.scalanative.posix.unistd
 import scala.scalanative.unsafe.*
 import scala.scalanative.unsigned.*
 
-import boilerplate.effect.EffIO
+import boilerplate.effect.Eff
 import cats.effect.IO
 import cats.effect.Resource
 
-// Covers [[FDPoll]]: one-shot `await` reports a readable descriptor, persistent `awaits` re-arms
+// Covers `FDPoll`: one-shot `await` reports a readable descriptor, persistent `awaits` re-arms
 // across deliveries on one handle, and using a released watcher is a typed error.
 final class FDPollSpec extends EmileSuite:
 
   test("await fires Readable when the pipe becomes readable") {
     pipeResource.use: (readFd, writeFd) =>
-      val poll = FDPoll.resource(readFd, Set(FDEvent.Readable)).use(_.await).absolve
+      val poll = FDPoll.watch(readFd, Set(FDEvent.Readable)).use(_.await).absolve
       val write = IO.sleep(100.millis) *> IO(writeByte(writeFd))
       poll.both(write).timeout(5.seconds).map((events, _) => assert(events.contains(FDEvent.Readable)))
   }
@@ -39,7 +39,7 @@ final class FDPollSpec extends EmileSuite:
     pipeResource.use: (readFd, writeFd) =>
       // The byte is never read, so the pipe stays readable; each re-armed poll fires again, so one
       // write yields three deliveries only if the stream re-arms across them.
-      val events = FDPoll.resource(readFd, Set(FDEvent.Readable)).use(_.awaits.take(3).compile.toList).absolve
+      val events = FDPoll.watch(readFd, Set(FDEvent.Readable)).use(_.awaits.take(3).compile.toList).absolve
       val write = IO.sleep(100.millis) *> IO(writeByte(writeFd))
       events
         .both(write)
@@ -47,11 +47,21 @@ final class FDPollSpec extends EmileSuite:
         .map((es, _) => assert(es.size == 3 && es.forall(_.contains(FDEvent.Readable)), s"expected 3 Readable, got: $es"))
   }
 
+  test("an await parked when the watcher releases is completed rather than left waiting") {
+    pipeResource.use: (readFd, _) =>
+      FDPoll
+        .watch(readFd, Set(FDEvent.Readable))
+        .use(poll => poll.await.either.absolve.start.flatMap(fibre => IO.sleep(200.millis).as(fibre)))
+        .absolve
+        .flatMap(fibre => fibre.joinWithNever.timeout(10.seconds))
+        .map(outcome => assertEquals(outcome, Left(EmileError.IO.AlreadyClosed): Either[EmileError.IO, Set[FDEvent]]))
+  }
+
   test("await on a released watcher is a typed AlreadyClosed, not a use-after-free") {
     pipeResource.use: (readFd, _) =>
       (for
-        leaked <- FDPoll.resource(readFd, Set(FDEvent.Readable)).use(poll => EffIO.succeed(poll)).absolve
-        result <- leaked.await.either
+        leaked <- FDPoll.watch(readFd, Set(FDEvent.Readable)).use(poll => Eff.succeed(poll)).absolve
+        result <- leaked.await.either.absolve
       yield assertEquals(result, Left(EmileError.IO.AlreadyClosed): Either[EmileError.IO, Set[FDEvent]]))
         .timeout(5.seconds)
   }
@@ -59,20 +69,18 @@ final class FDPollSpec extends EmileSuite:
   test("a second concurrent await fails fast with ConflictingOperation") {
     pipeResource.use: (readFd, _) =>
       FDPoll
-        .resource(readFd, Set(FDEvent.Readable))
+        .watch(readFd, Set(FDEvent.Readable))
         .use(poll =>
-          EffIO.liftF(
-            for
-              // The pipe is never written, so the first await arms and blocks; the second conflicts.
-              blocked <- poll.await.absolve.start
-              _ <- IO.sleep(100.millis)
-              result <- poll.await.either
-              _ <- blocked.cancel
-              _ <- IO(result match
-                     case Left(EmileError.IO.ConflictingOperation) => ()
-                     case other => fail(s"expected ConflictingOperation, got: $other"))
-            yield ()
-          )
+          for
+            // The pipe is never written, so the first await arms and blocks; the second conflicts.
+            blocked <- poll.await.absolve.start
+            _ <- IO.sleep(100.millis)
+            result <- poll.await.either.absolve
+            _ <- blocked.cancel
+            _ <- IO(result match
+                   case Left(EmileError.IO.ConflictingOperation) => ()
+                   case other => fail(s"expected ConflictingOperation, got: $other"))
+          yield ()
         )
         .absolve
         .timeout(5.seconds)

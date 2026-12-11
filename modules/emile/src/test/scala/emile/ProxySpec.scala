@@ -17,7 +17,7 @@ package emile
 
 import scala.concurrent.duration.*
 
-import boilerplate.effect.EffIO
+import boilerplate.effect.Eff
 import cats.effect.IO
 import fs2.Chunk
 import com.comcast.ip4s.IpAddress
@@ -25,7 +25,7 @@ import com.comcast.ip4s.Ipv4Address
 import com.comcast.ip4s.Port
 import com.comcast.ip4s.SocketAddress
 
-// Covers [[Socket.proxy]]: a front client's bytes reach a backend and the backend's reply returns,
+// Covers `Socket.proxy`: a front client's bytes reach a backend and the backend's reply returns,
 // and a half-close on the front is propagated through to the backend so its echo terminates.
 final class ProxySpec extends EmileSuite:
 
@@ -36,12 +36,10 @@ final class ProxySpec extends EmileSuite:
     val payload: Chunk[Byte] = Chunk.array("through-the-proxy".getBytes("UTF-8"))
     TCP
       .bind(anyLoopback, TCPOptions.server)
-      .widen[EmileError]
       .use(backend =>
         TCP
           .bind(anyLoopback, TCPOptions.server)
-          .widen[EmileError]
-          .use(front => EffIO.liftF(runProxy(backend, front, payload)))
+          .use(front => runProxy(backend, front, payload))
       )
       .absolve
       .timeout(15.seconds)
@@ -50,8 +48,7 @@ final class ProxySpec extends EmileSuite:
   test("proxy tears down the surviving direction when the other fails, instead of hanging") {
     TCP
       .bind(anyLoopback, TCPOptions.server)
-      .widen[EmileError]
-      .use(server => EffIO.liftF(halfOpenProxy(server)))
+      .use(server => halfOpenProxy(server))
       .absolve
       .timeout(15.seconds)
   }
@@ -62,15 +59,15 @@ final class ProxySpec extends EmileSuite:
   private def halfOpenProxy(server: TCPServer): IO[Unit] =
     val serverSide: IO[Unit] =
       server.accepted.zipWithIndex
-        .evalMap((accept, idx) => accept.use(sock => if idx == 0L then sock.closeReset else EffIO.liftF(IO.never[Unit])))
+        .evalMap((accept, idx) => accept.use(sock => if idx == 0L then sock.closeReset else IO.never[Unit]))
         .compile
         .drain
         .absolve
     serverSide.background.use(_ =>
       (for
-        a <- TCP.connect(server.address).widen[EmileError]
-        b <- TCP.connect(server.address).widen[EmileError]
-      yield (a, b)).use((a, b) => EffIO.liftF(Socket.proxy(a, b).either.void)).absolve
+        a <- TCP.connect(server.address)
+        b <- TCP.connect(server.address)
+      yield (a, b)).use((a, b) => Socket.proxy(a, b).either.void).absolve
     )
 
   private def runProxy(backend: TCPServer, front: TCPServer, payload: Chunk[Byte]): IO[Unit] =
@@ -86,7 +83,7 @@ final class ProxySpec extends EmileSuite:
     // The proxy accepts one front connection, dials the backend, and splices them.
     val proxyWork: IO[Unit] =
       front.accepted
-        .evalMap(_.use(clientSide => EffIO.liftF(bridge(backend, clientSide))))
+        .evalMap(_.use(clientSide => bridge(backend, clientSide)))
         .head
         .compile
         .drain
@@ -97,23 +94,19 @@ final class ProxySpec extends EmileSuite:
   private def bridge(backend: TCPServer, clientSide: TCPSocket): IO[Unit] =
     TCP
       .connect(backend.address)
-      .widen[EmileError]
-      .use(backendSide => EffIO.liftF(Socket.proxy(clientSide, backendSide).absolve))
+      .use(backendSide => Socket.proxy(clientSide, backendSide).absolve)
       .absolve
 
   private def frontClient(front: TCPServer, payload: Chunk[Byte]): IO[Unit] =
     TCP
       .connect(front.address)
-      .widen[EmileError]
       .use(socket =>
-        EffIO.liftF(
-          for
-            _ <- socket.write(payload).absolve
-            _ <- socket.endOfOutput.absolve
-            echo <- socket.reads.compile.to(Chunk).absolve
-            _ <- IO(assertEquals(echo.toList, payload.toList))
-          yield ()
-        )
+        for
+          _ <- socket.write(payload).absolve
+          _ <- socket.endOfOutput.absolve
+          echo <- socket.reads.compile.to(Chunk).absolve
+          _ <- IO(assertEquals(echo.toList, payload.toList))
+        yield ()
       )
       .absolve
 

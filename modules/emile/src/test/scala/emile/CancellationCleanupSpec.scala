@@ -17,7 +17,7 @@ package emile
 
 import scala.concurrent.duration.*
 
-import boilerplate.effect.EffIO
+import boilerplate.effect.Eff
 import cats.effect.IO
 import com.comcast.ip4s.*
 
@@ -34,19 +34,18 @@ final class CancellationCleanupSpec extends EmileSuite:
     // this would hang; Resource.makeFull + poll makes the in-flight connect cancelable. The address is
     // unroutable either way, so the attempt always fails - the guard is that it *completes* in bound.
     val unreachable = SocketAddress(ipv4"192.0.2.1", port"9")
-    TCP.connect(unreachable).use_.timeout(3.seconds, EmileError.Connect.TimedOut).either.map(_.isLeft).assertEquals(true)
+    TCP.connect(unreachable).use_.timeout(3.seconds, EmileError.Connect.TimedOut).either.absolve.map(_.isLeft).assertEquals(true)
   }
 
   test("cancelling a waiting accept leaves the listener able to accept") {
     TCP
       .bind(anyLoopback)
-      .widen[EmileError]
       .use { server =>
         val acceptOne = server.acceptOne.use_.absolve
         // Hold the connection so the server accepts before the client closes (a rapid close aborts the accept).
         val connectHold =
-          TCP.connect(server.address).widen[EmileError].use(_ => EffIO.liftF(IO.sleep(150.millis))).absolve
-        EffIO.liftF(acceptOne.timeoutTo(300.millis, IO.unit).flatMap(_ => IO.both(acceptOne, connectHold).map(_ => ())))
+          TCP.connect(server.address).use(_ => IO.sleep(150.millis)).absolve
+        acceptOne.timeoutTo(300.millis, IO.unit).flatMap(_ => IO.both(acceptOne, connectHold).map(_ => ()))
       }
       .absolve
       .timeout(5.seconds)
@@ -57,10 +56,9 @@ final class CancellationCleanupSpec extends EmileSuite:
     def round: IO[Unit] =
       TCP
         .bind(anyLoopback)
-        .widen[EmileError]
         .use { server =>
-          val connect = TCP.connect(server.address).widen[EmileError].use_.absolve.attempt.map(_ => ())
-          EffIO.liftF(connect.timeoutTo(20.millis, IO.unit))
+          val connect = TCP.connect(server.address).use_.absolve.attempt.map(_ => ())
+          connect.timeoutTo(20.millis, IO.unit)
         }
         .absolve
     round.replicateA_(50).timeout(60.seconds)

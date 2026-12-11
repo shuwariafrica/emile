@@ -25,7 +25,7 @@ import scala.scalanative.unsafe.toCString
 import scala.scalanative.unsigned.*
 
 import boilerplate.Slice
-import boilerplate.effect.EffIO
+import boilerplate.effect.Eff
 import cats.effect.IO
 import cats.effect.Resource
 import fs2.Stream
@@ -56,7 +56,7 @@ final class OpenFileWriteSpec extends EmileSuite:
     tempDir.use: dir =>
       val path = dir.resolve("exclusive.bin")
       IO.blocking(Files.write(path, "existing".getBytes("UTF-8")): Unit) *>
-        OpenFile.open(path, OpenMode.CreateNew).use(_ => EffIO.succeed(())).either.map {
+        OpenFile.open(path, OpenMode.CreateNew).use(_ => Eff.succeed(())).either.absolve.map {
           case Left(EmileError.IO.AlreadyExists) => ()
           case other => fail(s"expected AlreadyExists, got: $other")
         }
@@ -109,7 +109,7 @@ final class OpenFileWriteSpec extends EmileSuite:
       val path = dir.resolve("piped.bin")
       OpenFile
         .open(path, OpenMode.Write)
-        .use(file => Stream.emits(payload).covary[EmIO.Of[EmileError.IO]].through(file.writes).compile.drain)
+        .use(file => Stream.emits(payload).covary[Eff.Of[EmileError.IO]].through(file.writes).compile.drain)
         .absolve *>
         readBack(path).map(read => assert(read.sameElements(payload), "the writes pipe dropped or reordered bytes"))
   }
@@ -127,16 +127,6 @@ final class OpenFileWriteSpec extends EmileSuite:
           assert(status.isFile, "regular file not reported as such")
           assert(!status.isDirectory)
           assert(status.lastModified.seconds > 0L, "modification time not populated")
-  }
-
-  test("chmod sets the permission bits, read back through stat") {
-    tempDir.use: dir =>
-      val path = dir.resolve("chmod.bin")
-      OpenFile
-        .open(path, OpenMode.Write)
-        .use(file => file.write(Slice.of("x".getBytes("UTF-8"))) *> file.chmod(0x180) *> file.stat)
-        .absolve
-        .map(status => assertEquals(status.permissions, 0x180)) // 0600
   }
 
   test("setTimes sets explicit times, leaves an omitted one, and applies now") {
@@ -165,7 +155,7 @@ final class OpenFileWriteSpec extends EmileSuite:
     // reader then unblocks any open the cancel could not stop, whose fd the orphan path closes.
     fifo.use: path =>
       val cancelBlockedOpen =
-        OpenFile.open(Path.of(path), OpenMode.Write).use(_ => EffIO.succeed(())).absolve.timeout(200.millis).attempt.void
+        OpenFile.open(Path.of(path), OpenMode.Write).use(_ => Eff.succeed(())).absolve.timeout(200.millis).attempt.void
       val unblock = IO.blocking { val r = new java.io.FileInputStream(path); r.close() }
       (cancelBlockedOpen *> unblock *> IO.sleep(100.millis)).timeout(10.seconds)
   }

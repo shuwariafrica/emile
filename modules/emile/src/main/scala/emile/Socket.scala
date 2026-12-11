@@ -27,7 +27,11 @@ import scala.scalanative.unsafe.*
 import scala.scalanative.unsigned.*
 
 import boilerplate.Slice
-import boilerplate.effect.EffIO
+import boilerplate.effect.Eff
+import boilerplate.effect.EffResource
+import boilerplate.nullable.*
+import boilerplate.stream.EffPipe
+import boilerplate.stream.EffStream
 import cats.effect.IO
 import fs2.Chunk
 import com.comcast.ip4s.IpAddress
@@ -40,6 +44,7 @@ import emile.unsafe.LiveHandle
 import emile.unsafe.ResizableBuffer
 import emile.unsafe.Routing
 import emile.unsafe.SockAddr
+import emile.unsafe.SocketOptions
 
 // The per-socket state: the shared stream state (live handle, read buffer, read/write guards) plus the
 // captured local and peer addresses, reinterpreted at the socket's AddressOf[K] by the accessors.
@@ -102,7 +107,7 @@ type AddressOf[K <: SocketKind] = K match
   */
 object Socket:
 
-  given [K <: SocketKind] => CanEqual[Socket[K], Socket[K]] = CanEqual.derived
+  given canEqual: [K <: SocketKind] => CanEqual[Socket[K], Socket[K]] = CanEqual.derived
 
   extension [K <: SocketKind](socket: Socket[K])
 
@@ -116,23 +121,23 @@ object Socket:
       * stream; if the consumer falls behind, libuv is paused with `uv_read_stop` and resumed when
       * the consumer pulls.
       */
-    def reads: EmStream[EmileError.IO, Byte] = StreamCore.reads(socket)
+    def reads: EffStream[EmileError.IO, Byte] = StreamCore.reads(socket)
 
     /** A pipe that writes every byte the source emits to the socket, chunk-by-chunk. */
-    def writes: EmPipe[EmileError.IO, Byte, Nothing] = StreamCore.writes(socket)
+    def writes: EffPipe[EmileError.IO, Byte, Nothing] = StreamCore.writes(socket)
 
     /** Half-close the write side via `uv_shutdown`; pending writes drain to the kernel first. Fails
       * with [[EmileError.IO.ConflictingOperation]] if a raw-fd [[sendFile]] is in flight, whose
       * bytes the FIN would otherwise truncate.
       */
-    def endOfOutput: EmIO[EmileError.IO, Unit] =
-      EffIO.attempt(shutdownWrite(socket), EmileError.IO.Unexpected(_))
+    def endOfOutput: Eff[EmileError.IO, Unit] =
+      Eff.attempt(shutdownWrite(socket), EmileError.IO.Unexpected(_))
 
     /** Stop accepting further data from the peer - `shutdown(fd, SHUT_RD)` on the underlying
       * descriptor. `ENOTCONN` is treated as success: the connection already ended.
       */
-    def endOfInput: EmIO[EmileError.IO, Unit] =
-      EffIO.lift(
+    def endOfInput: Eff[EmileError.IO, Unit] =
+      Eff.lift(
         Routing.onOwner(poller(socket))(LiveHandle.tryUse(socket.live, closedIo)(handle => shutdownRead(handle)))
       )
 
@@ -140,19 +145,19 @@ object Socket:
       * side.
       */
     @targetName("ext_read")
-    inline def read(maxBytes: Int): EmIO[EmileError.IO, Option[Chunk[Byte]]] =
+    inline def read(maxBytes: Int): Eff[EmileError.IO, Option[Chunk[Byte]]] =
       StreamCore.readOnce(socket, maxBytes)
 
     /** Read exactly `numBytes`, accumulating across libuv reads. Fails with
       * [[EmileError.IO.EndOfStream]] if the peer half-closes before `numBytes` arrives.
       */
     @targetName("ext_readN")
-    inline def readN(numBytes: Int): EmIO[EmileError.IO, Chunk[Byte]] =
+    inline def readN(numBytes: Int): Eff[EmileError.IO, Chunk[Byte]] =
       StreamCore.readNBytes(socket, numBytes)
 
     /** Write `chunk`. The buffer is held reachable across the in-flight `uv_write`. */
     @targetName("ext_write")
-    inline def write(chunk: Chunk[Byte]): EmIO[EmileError.IO, Unit] =
+    inline def write(chunk: Chunk[Byte]): Eff[EmileError.IO, Unit] =
       StreamCore.writeChunk(socket, chunk)
 
     /** Write `chunks` as one ordered, atomic `uv_write` - a single syscall gathering every buffer,
@@ -160,7 +165,7 @@ object Socket:
       * skipped; each backing buffer is held reachable across the in-flight write.
       */
     @targetName("ext_writeChunks")
-    inline def write(chunks: Seq[Chunk[Byte]]): EmIO[EmileError.IO, Unit] =
+    inline def write(chunks: Seq[Chunk[Byte]]): Eff[EmileError.IO, Unit] =
       StreamCore.writeChunks(socket, chunks)
 
     /** Reads one chunk and hands `f` a borrowed [[boilerplate.Slice Slice]] over the receive
@@ -170,7 +175,7 @@ object Socket:
       * half-closes.
       */
     @targetName("ext_readSlice")
-    inline def read[E <: Throwable, A](f: Slice => EmIO[E, A]): EmIO[EmileError.IO | E, Option[A]] =
+    inline def read[E <: Throwable, A](f: Slice => Eff[E, A]): Eff[EmileError.IO | E, Option[A]] =
       StreamCore.readPtrOnce(socket, f)
 
     /** Write `slice` with no copy. The region is borrowed by the write until the effect completes,
@@ -181,7 +186,7 @@ object Socket:
       * sequenced before the next fill; see the write-path section of the README.
       */
     @targetName("ext_writeSlice")
-    inline def write(slice: Slice): EmIO[EmileError.IO, Unit] =
+    inline def write(slice: Slice): Eff[EmileError.IO, Unit] =
       StreamCore.writeSlice(socket, slice)
 
     /** Write `slices` as one ordered, atomic `uv_write` gathering every region, so a batch cannot
@@ -189,7 +194,7 @@ object Socket:
       * the effect completes, as with the single-slice `write`.
       */
     @targetName("ext_writeSlices")
-    inline def write(slices: Seq[Slice]): EmIO[EmileError.IO, Unit] =
+    inline def write(slices: Seq[Slice]): Eff[EmileError.IO, Unit] =
       StreamCore.writeSlices(socket, slices)
 
     /** Synchronous best-effort write of `slice` on the owning loop thread via `uv_try_write` - no
@@ -198,7 +203,7 @@ object Socket:
       * `write(slice.drop(n))`. The region is borrowed for the call only.
       */
     @targetName("ext_tryWrite")
-    inline def tryWrite(slice: Slice): EmIO[EmileError.IO, Int] =
+    inline def tryWrite(slice: Slice): Eff[EmileError.IO, Int] =
       StreamCore.tryWriteSlice(socket, slice)
 
     /** Zero-copy kernel-to-socket via `uv_fs_sendfile` - one best-effort syscall, returning the
@@ -209,7 +214,7 @@ object Socket:
       * For a backpressured whole-file transfer use `file.reads.through(socket.writes)`.
       */
     @targetName("ext_sendFile")
-    inline def sendFile(file: OpenFile, offset: Long, length: Long): EmIO[EmileError.IO, Long] =
+    inline def sendFile(file: OpenFile, offset: Long, length: Long): Eff[EmileError.IO, Long] =
       sendFileFromOpen(socket, file, offset, length)
 
     /** Reads continuously, running `onChunk` inline on the owning loop thread with a borrowed
@@ -218,7 +223,7 @@ object Socket:
       * nor retain its slice past returning; a `Left(e)` stops the read early.
       */
     @targetName("ext_consume")
-    inline def consume[E <: Throwable](onChunk: Slice => Either[E, Unit]): EmIO[EmileError.IO | E, Unit] =
+    inline def consume[E <: Throwable](onChunk: Slice => Either[E, Unit]): Eff[EmileError.IO | E, Unit] =
       StreamCore.consumeAll(socket, onChunk)
 
     /** Runs `thunk` on the socket's owning loop thread, so thread-unsafe C state - a stateful
@@ -227,7 +232,7 @@ object Socket:
       * it returns.
       */
     @targetName("ext_onLoop")
-    inline def onLoop[E <: Throwable, A](thunk: => Either[E, A]): EmIO[EmileError.IO | E, A] =
+    inline def onLoop[E <: Throwable, A](thunk: => Either[E, A]): Eff[EmileError.IO | E, A] =
       runOnLoop(socket, thunk)
 
   end extension
@@ -238,25 +243,25 @@ object Socket:
       * for small writes at the cost of more packets.
       */
     @targetName("ext_setNoDelay")
-    inline def setNoDelay(enabled: Boolean): EmIO[EmileError.IO, Unit] =
+    inline def setNoDelay(enabled: Boolean): Eff[EmileError.IO, Unit] =
       noDelayOn(socket, enabled)
 
     /** The live `TCP_NODELAY` state, read through `getsockopt` - the read counterpart to
       * [[setNoDelay]].
       */
-    def noDelay: EmIO[EmileError.IO, Boolean] =
+    def noDelay: Eff[EmileError.IO, Boolean] =
       optionBool(socket, in.IPPROTO_TCP, tcp.TCP_NODELAY)
 
     /** Configure keep-alive probing; `None` disables it. */
     @targetName("ext_setKeepAlive")
-    inline def setKeepAlive(keepAlive: Option[TCPKeepAlive]): EmIO[EmileError.IO, Unit] =
+    inline def setKeepAlive(keepAlive: Option[TCPKeepAlive]): Eff[EmileError.IO, Unit] =
       keepAliveOn(socket, keepAlive)
 
     /** The live keep-alive configuration - `None` when `SO_KEEPALIVE` is off, otherwise the idle,
       * interval, and probe count read back from the socket. The read counterpart to
       * [[setKeepAlive]].
       */
-    def keepAlive: EmIO[EmileError.IO, Option[TCPKeepAlive]] =
+    def keepAlive: Eff[EmileError.IO, Option[TCPKeepAlive]] =
       keepAliveConfig(socket)
 
     /** Abortively close the connection with a TCP RST rather than a graceful FIN, discarding any
@@ -266,15 +271,27 @@ object Socket:
       * [[sendFile]] is in flight or the write side is already half-closed with [[endOfOutput]],
       * neither of which libuv allows a reset to race.
       */
-    def closeReset: EmIO[EmileError.IO, Unit] =
+    def closeReset: Eff[EmileError.IO, Unit] =
       resetConnection(socket)
   end extension
 
   extension (socket: IPCSocket)
 
-    /** The credentials of the connected peer process, for a server to authorise a local client. */
-    def peerCredentials: EmIO[EmileError.IO, PeerCredentials] =
-      peerCredentialsOf(socket)
+    /** The identity the kernel attests for the connected peer process - what a server authorises a
+      * local client against. See [[PeerIdentity]] for what the platform attests and for how far the
+      * snapshot can be trusted.
+      */
+    def peerIdentity: Eff[EmileError.IO, PeerIdentity] =
+      Eff.lift(Routing.onOwner(poller(socket))(LiveHandle.tryUse(socket.live, closedPeerIdentity)(readPeerIdentity)))
+
+  /** A connected pair of local stream sockets - a full-duplex in-process channel with no name and
+    * no filesystem entry, for handing one end to a subprocess or splitting work across fibres. Both
+    * ends are on the acquiring worker's loop, and both are closed on release.
+    *
+    * The pair's [[SocketKind]] is [[PairKind]], which is whatever the platform's local pair really
+    * is - on Linux a Unix-domain stream pair, so both ends carry `peerIdentity`.
+    */
+  def pair: EffResource[EmileError.IO, (Socket[PairKind], Socket[PairKind])] = SocketPairPlatform.pair
 
   /** Splice two connected sockets into a bidirectional pipe - the reverse-proxy / sidecar building
     * block. Each direction is copied, and when one side reaches end of input its half-close is
@@ -282,18 +299,17 @@ object Socket:
     * once both directions close, and a failure on either tears down the other. The sockets may be
     * of different kinds - a TCP front spliced to an [[IPC$ IPC]] backend, for instance.
     */
-  def proxy(a: AnySocket, b: AnySocket): EmIO[EmileError.IO, Unit] =
+  def proxy(a: AnySocket, b: AnySocket): Eff[EmileError.IO, Unit] =
     val aToB = a.reads.through(b.writes).compile.drain.flatMap(_ => b.endOfOutput)
     val bToA = b.reads.through(a.writes).compile.drain.flatMap(_ => a.endOfOutput)
     // absolve is the projection onto IO's channel, where a typed failure already rides, so IO.both
     // cancels the still-running sibling. Unexpected is idempotent, so re-typing wraps only a defect.
-    EffIO.attempt(IO.both(aToB.absolve, bToA.absolve).void, EmileError.IO.Unexpected(_))
+    Eff.attempt(IO.both(aToB.absolve, bToA.absolve).void, EmileError.IO.Unexpected(_))
 
-  /** Build a [[Socket]] of kind `K` over an already-initialised libuv handle - called once the
-    * transport entry (`uv_*_init` + `uv_*_connect` or `uv_accept`) and the address capture have
-    * succeeded. The stored addresses must be the [[AddressOf]] for `K`; the `address` /
-    * `peerAddress` accessors reinterpret them at that type.
-    */
+  // Build a `Socket` of kind `K` over an already-initialised libuv handle - called once the transport entry
+  // (`uv_*_init` + `uv_*_connect` or `uv_accept`) and the address capture have succeeded. The stored
+  // addresses must be the `AddressOf` for `K`; the `address` / `peerAddress` accessors reinterpret them at
+  // that type.
   private[emile] def construct[K <: SocketKind](
     handle: Ptr[Byte],
     poller: LibUVPoller,
@@ -302,31 +318,28 @@ object Socket:
   ): Socket[K] =
     new StreamSocketState(LiveHandle(poller, handle), address, peerAddress, ResizableBuffer(StreamCore.DefaultReadSize))
 
-  /** The canonical release for a socket - the shared [[StreamCore$ StreamCore]] reclamation: stop
-    * any in-flight read, reclaim the handle, and free the per-socket buffer.
-    */
+  // The canonical release for a socket - the shared `StreamCore` reclamation: stop any
+  // in-flight read, reclaim the handle, and free the per-socket buffer.
   private[emile] def release(socket: AnySocket): IO[Unit] =
     StreamCore.release(socket)
 
-  /** Apply the per-socket TCP tuning in `options` - the one finish-socket step shared by connect
-    * and accept. Takes [[AnySocket]] so the kind-erased accept finish can carry it; it is only ever
-    * applied to a TCP socket.
-    */
-  private[emile] def applyOptions(socket: AnySocket, options: TCPOptions): EmIO[EmileError.IO, Unit] =
-    val noDelayStep = if options.noDelay then socket.setNoDelay(true) else EffIO.succeed(())
+  // Apply the per-socket TCP tuning in `options` - the one finish-socket step shared by connect and accept.
+  // Takes `AnySocket` so the kind-erased accept finish can carry it; it is only ever applied to a TCP
+  // socket.
+  private[emile] def applyOptions(socket: AnySocket, options: TCPOptions): Eff[EmileError.IO, Unit] =
+    val noDelayStep = if options.noDelay then socket.setNoDelay(true) else Eff.succeed(())
     val keepAliveStep = options.keepAlive match
-      case None => EffIO.succeed(())
+      case None => Eff.succeed(())
       case Some(ka) => socket.setKeepAlive(Some(ka))
     noDelayStep.flatMap(_ => keepAliveStep)
 
-  /** Read the local address of a bound / connected `uv_tcp_t` handle. Run on the owner thread.
-    * `Left(rc)` for a libuv error; `Left(0)` for the should-never-happen unsupported-address-family
-    * result of `SockAddr.read`.
-    */
+  // Read the local address of a bound / connected `uv_tcp_t` handle. Run on the owner thread. `Left(rc)` for
+  // a libuv error; `Left(0)` for the should-never-happen unsupported-address-family result of
+  // `SockAddr.read`.
   private[emile] def localAddressOf(handle: Ptr[Byte]): Either[Int, SocketAddress[IpAddress]] =
     addressOf(LibUV.uv_tcp_getsockname, handle)
 
-  /** Read the peer address of a connected `uv_tcp_t` handle. Same contract as [[localAddressOf]]. */
+  // Read the peer address of a connected `uv_tcp_t` handle. Same contract as `localAddressOf`.
   private[emile] def peerAddressOf(handle: Ptr[Byte]): Either[Int, SocketAddress[IpAddress]] =
     addressOf(LibUV.uv_tcp_getpeername, handle)
 
@@ -336,8 +349,8 @@ object Socket:
   // The closed-branch result for a handle access that returns a typed Either.
   private val closedIo: Either[EmileError.IO, Unit] = Left(EmileError.IO.AlreadyClosed)
 
-  // The closed-branch result for peerCredentials.
-  private val closedPeerCred: Either[EmileError.IO, PeerCredentials] = Left(EmileError.IO.AlreadyClosed)
+  // The closed-branch result for peerIdentity.
+  private val closedPeerIdentity: Either[EmileError.IO, PeerIdentity] = Left(EmileError.IO.AlreadyClosed)
 
   // phantom-guided: construct[K] stores exactly the AddressOf[K] for this kind in the address slots.
   private def addrOf[K <: SocketKind](address: Matchable): AddressOf[K] =
@@ -370,7 +383,7 @@ object Socket:
             val rc = LibUV.uv_shutdown(req, handle, shutdownCb)
             if rc < 0 then
               stdlib.free(req)
-              cb(Left(IOMapping.fromCode(rc)))
+              cb(Left(IOMapping.fromCode(ErrorCode(rc))))
             else
               socket.outputShutdown = true
               CallbackBridge.storeReq(poller(socket), req, shutdownDeliver(poller(socket), cb))
@@ -380,7 +393,7 @@ object Socket:
     (status, req) =>
       CallbackBridge.releaseReq(poller, req)
       stdlib.free(req)
-      if status < 0 then cb(Left(IOMapping.fromCode(status)))
+      if status < 0 then cb(Left(IOMapping.fromCode(ErrorCode(status))))
       else cb(Right(()))
 
   private val shutdownCb: LibUV.ShutdownCB = (req: Ptr[Byte], status: CInt) =>
@@ -391,18 +404,18 @@ object Socket:
   private def shutdownRead(handle: Ptr[Byte]): Either[EmileError.IO, Unit] =
     val fdCell = stackalloc[CInt]()
     val rc1 = LibUV.uv_fileno(handle, fdCell)
-    if rc1 < 0 then Left(IOMapping.fromCode(rc1))
+    if rc1 < 0 then Left(IOMapping.fromCode(ErrorCode(rc1)))
     else
       val rc2 = posixSocket.shutdown(!fdCell, 0)
       if rc2 < 0 then
         val err = libcErrno.errno
         // ENOTCONN: the connection already ended - treat the half-close as a no-op.
         if err == posixErrno.ENOTCONN then Right(())
-        else Left(IOMapping.fromCode(-err))
+        else Left(IOMapping.fromCode(ErrorCode(-err)))
       else Right(())
 
-  private def resetConnection(socket: StreamSocketState): EmIO[EmileError.IO, Unit] =
-    EffIO.attempt(
+  private def resetConnection(socket: StreamSocketState): Eff[EmileError.IO, Unit] =
+    Eff.attempt(
       IO.async[Unit] { cb =>
         Routing.onOwner(poller(socket)):
           LiveHandle.tryUse(socket.live, closedAsync(cb)): handle =>
@@ -416,8 +429,7 @@ object Socket:
               // Complete a concurrent in-flight read before stopping it and repurposing the data slot,
               // or its continuation would never fire. The local side initiated the reset, so the reader
               // sees AlreadyClosed (ConnectionReset would falsely imply the peer).
-              val terminate = socket.readTerminate
-              if terminate ne null then
+              socket.readTerminate.fold(()): terminate =>
                 socket.readTerminate = null
                 terminate(EmileError.IO.AlreadyClosed)
               LibUV.uv_read_stop(handle): Unit
@@ -430,7 +442,7 @@ object Socket:
                 // libuv declined to close (a pending shutdown, or a refused SO_LINGER); the handle stays
                 // live for the socket's own release. Drop the completion holder and surface the code.
                 CallbackBridge.clear(poller(socket), handle)
-                cb(Left(IOMapping.fromCode(rc)))
+                cb(Left(IOMapping.fromCode(ErrorCode(rc))))
                 None
               else
                 // Mark closed so the socket's release does not uv_close the already-reset handle.
@@ -440,35 +452,19 @@ object Socket:
       EmileError.IO.Unexpected(_)
     )
 
-  // scala-native's posix layer does not bind SO_PEERCRED; the value (17) is Linux's (asm-generic/socket.h).
-  private inline val SoPeerCred = 17
-
-  // struct ucred { pid_t pid; uid_t uid; gid_t gid; } - three 32-bit ints on Linux.
-  private type Ucred = CStruct3[CInt, CInt, CInt]
-
-  private def peerCredentialsOf(socket: StreamSocketState): EmIO[EmileError.IO, PeerCredentials] =
-    EffIO.lift(Routing.onOwner(poller(socket))(LiveHandle.tryUse(socket.live, closedPeerCred)(readPeerCred)))
-
-  private def readPeerCred(handle: Ptr[Byte]): Either[EmileError.IO, PeerCredentials] =
+  private def readPeerIdentity(handle: Ptr[Byte]): Either[EmileError.IO, PeerIdentity] =
     val fdCell = stackalloc[CInt]()
-    val rc1 = LibUV.uv_fileno(handle, fdCell)
-    if rc1 < 0 then Left(IOMapping.fromCode(rc1))
-    else
-      val cred = stackalloc[Ucred]()
-      val len = stackalloc[posixSocket.socklen_t]()
-      !len = sizeof[Ucred].toUInt
-      val rc2 = posixSocket.getsockopt(!fdCell, posixSocket.SOL_SOCKET, SoPeerCred, cred.asInstanceOf[CVoidPtr], len)
-      // getsockopt sets errno on failure; -errno is the libuv-style code IOMapping expects.
-      if rc2 < 0 then Left(IOMapping.fromCode(-libcErrno.errno))
-      else Right(PeerCredentials(cred._1, cred._2, cred._3))
+    val rc = LibUV.uv_fileno(handle, fdCell)
+    if rc < 0 then Left(IOMapping.fromCode(ErrorCode(rc)))
+    else PeerIdentity.read(!fdCell).left.map(IOMapping.fromCode)
 
   private def sendFileFromOpen(
     socket: StreamSocketState,
     file: OpenFile,
     offset: Long,
     length: Long
-  ): EmIO[EmileError.IO, Long] =
-    EffIO.attempt(
+  ): Eff[EmileError.IO, Long] =
+    Eff.attempt(
       IO.async[Long] { cb =>
         Routing.onOwner(poller(socket)):
           LiveHandle.tryUse(socket.live, closedAsync(cb)): handle =>
@@ -493,14 +489,14 @@ object Socket:
     val fdCell = stackalloc[CInt]()
     val rc1 = LibUV.uv_fileno(handle, fdCell)
     if rc1 < 0 then
-      cb(Left(IOMapping.fromCode(rc1)))
+      cb(Left(IOMapping.fromCode(ErrorCode(rc1))))
       None
     else
       val req = allocFsReq()
       val rc2 = LibUV.uv_fs_sendfile(poller(socket).loop, req, !fdCell, OpenFile.descriptor(file), offset, length.toCSize, fsCb)
       if rc2 < 0 then
         cleanupFsReq(req)
-        cb(Left(IOMapping.fromCode(rc2)))
+        cb(Left(IOMapping.fromCode(ErrorCode(rc2))))
         None
       else
         socket.sendFileActive = true
@@ -527,27 +523,21 @@ object Socket:
       // A full send buffer surfaces as UV_EAGAIN; report it as 0 bytes sent (as tryWrite does),
       // matching the best-effort "bytes actually sent" contract.
       if result >= 0L then cb(Right(result))
-      else if result.toInt == ErrorCode.UV_EAGAIN then cb(Right(0L))
-      else cb(Left(IOMapping.fromCode(result.toInt)))
+      else if result.toInt == ErrorCode.EAGAIN.value then cb(Right(0L))
+      else cb(Left(IOMapping.fromCode(ErrorCode(result.toInt))))
 
   private val fsCb: LibUV.FSCB = (req: Ptr[Byte]) => CallbackBridge.loadReq[Ptr[Byte] => Unit](req).apply(req)
 
-  private def noDelayOn(socket: StreamSocketState, enabled: Boolean): EmIO[EmileError.IO, Unit] =
-    EffIO.lift(
+  private def noDelayOn(socket: StreamSocketState, enabled: Boolean): Eff[EmileError.IO, Unit] =
+    Eff.lift(
       Routing.onOwner(poller(socket)):
         LiveHandle.tryUse(socket.live, closedIo): handle =>
           val rc = LibUV.uv_tcp_nodelay(handle, if enabled then 1 else 0)
-          if rc < 0 then Left(IOMapping.fromCode(rc)) else Right(())
+          if rc < 0 then Left(IOMapping.fromCode(ErrorCode(rc))) else Right(())
     )
 
-  // scala-native's posix layer binds only TCP_NODELAY; these are Linux's TCP keep-alive option
-  // values (netinet/tcp.h) for the probe interval and count, set by setsockopt below.
-  private inline val TcpKeepIdle = 4
-  private inline val TcpKeepIntvl = 5
-  private inline val TcpKeepCnt = 6
-
-  private def keepAliveOn(socket: StreamSocketState, keepAlive: Option[TCPKeepAlive]): EmIO[EmileError.IO, Unit] =
-    EffIO.lift(
+  private def keepAliveOn(socket: StreamSocketState, keepAlive: Option[TCPKeepAlive]): Eff[EmileError.IO, Unit] =
+    Eff.lift(
       Routing.onOwner(poller(socket)):
         LiveHandle.tryUse(socket.live, closedIo): handle =>
           keepAlive match
@@ -564,16 +554,16 @@ object Socket:
       Left(EmileError.IO.InvalidArgument("keep-alive idle and interval must be at least 1 second and count at least 1"))
     else
       val rc = LibUV.uv_tcp_keepalive(handle, 1, ka.idle.toSeconds.toInt.toUInt)
-      if rc < 0 then Left(IOMapping.fromCode(rc)) else setKeepAliveProbes(handle, ka)
+      if rc < 0 then Left(IOMapping.fromCode(ErrorCode(rc))) else setKeepAliveProbes(handle, ka)
 
   private def setKeepAliveProbes(handle: Ptr[Byte], ka: TCPKeepAlive): Either[EmileError.IO, Unit] =
     val fdCell = stackalloc[CInt]()
     val fdRc = LibUV.uv_fileno(handle, fdCell)
-    if fdRc < 0 then Left(IOMapping.fromCode(fdRc))
+    if fdRc < 0 then Left(IOMapping.fromCode(ErrorCode(fdRc)))
     else
-      val intvlRc = setKeepAliveOption(!fdCell, TcpKeepIntvl, ka.interval.toSeconds.toInt)
-      if intvlRc < 0 then Left(IOMapping.fromCode(intvlRc))
-      else resultOf(setKeepAliveOption(!fdCell, TcpKeepCnt, ka.count))
+      val intvlRc = setKeepAliveOption(!fdCell, SocketOptions.TcpKeepIntvl, ka.interval.toSeconds.toInt)
+      if intvlRc < 0 then Left(IOMapping.fromCode(ErrorCode(intvlRc)))
+      else resultOf(setKeepAliveOption(!fdCell, SocketOptions.TcpKeepCnt, ka.count))
 
   // setsockopt returns 0 or -1 (setting errno); report -errno so IOMapping maps it as a libuv code.
   private def setKeepAliveOption(fd: Int, option: Int, value: Int): Int =
@@ -583,15 +573,15 @@ object Socket:
     if rc < 0 then -libcErrno.errno else 0
 
   private def resultOf(rc: Int): Either[EmileError.IO, Unit] =
-    if rc < 0 then Left(IOMapping.fromCode(rc)) else Right(())
+    if rc < 0 then Left(IOMapping.fromCode(ErrorCode(rc))) else Right(())
 
-  private def optionBool(socket: StreamSocketState, level: Int, option: Int): EmIO[EmileError.IO, Boolean] =
-    EffIO.lift(Routing.onOwner(poller(socket))(LiveHandle.tryUse(socket.live, closedBoolOption)(readOptionBool(_, level, option))))
+  private def optionBool(socket: StreamSocketState, level: Int, option: Int): Eff[EmileError.IO, Boolean] =
+    Eff.lift(Routing.onOwner(poller(socket))(LiveHandle.tryUse(socket.live, closedBoolOption)(readOptionBool(_, level, option))))
 
   private val closedBoolOption: Either[EmileError.IO, Boolean] = Left(EmileError.IO.AlreadyClosed)
 
-  private def keepAliveConfig(socket: StreamSocketState): EmIO[EmileError.IO, Option[TCPKeepAlive]] =
-    EffIO.lift(Routing.onOwner(poller(socket))(LiveHandle.tryUse(socket.live, closedKeepAlive)(readKeepAliveConfig(_))))
+  private def keepAliveConfig(socket: StreamSocketState): Eff[EmileError.IO, Option[TCPKeepAlive]] =
+    Eff.lift(Routing.onOwner(poller(socket))(LiveHandle.tryUse(socket.live, closedKeepAlive)(readKeepAliveConfig(_))))
 
   private val closedKeepAlive: Either[EmileError.IO, Option[TCPKeepAlive]] = Left(EmileError.IO.AlreadyClosed)
 
@@ -600,13 +590,13 @@ object Socket:
   private def readOptionInt(handle: Ptr[Byte], level: Int, option: Int): Either[EmileError.IO, Int] =
     val fdCell = stackalloc[CInt]()
     val rc1 = LibUV.uv_fileno(handle, fdCell)
-    if rc1 < 0 then Left(IOMapping.fromCode(rc1))
+    if rc1 < 0 then Left(IOMapping.fromCode(ErrorCode(rc1)))
     else
       val cell = stackalloc[CInt]()
       val len = stackalloc[posixSocket.socklen_t]()
       !len = sizeof[CInt].toUInt
       val rc2 = posixSocket.getsockopt(!fdCell, level, option, cell.asInstanceOf[CVoidPtr], len)
-      if rc2 < 0 then Left(IOMapping.fromCode(-libcErrno.errno))
+      if rc2 < 0 then Left(IOMapping.fromCode(ErrorCode(-libcErrno.errno)))
       else Right(!cell)
 
   private def readOptionBool(handle: Ptr[Byte], level: Int, option: Int): Either[EmileError.IO, Boolean] =
@@ -619,19 +609,19 @@ object Socket:
       if !on then Right(Option.empty[TCPKeepAlive])
       else
         for
-          idle <- readOptionInt(handle, in.IPPROTO_TCP, TcpKeepIdle)
-          intvl <- readOptionInt(handle, in.IPPROTO_TCP, TcpKeepIntvl)
-          count <- readOptionInt(handle, in.IPPROTO_TCP, TcpKeepCnt)
+          idle <- readOptionInt(handle, in.IPPROTO_TCP, SocketOptions.TcpKeepIdle)
+          intvl <- readOptionInt(handle, in.IPPROTO_TCP, SocketOptions.TcpKeepIntvl)
+          count <- readOptionInt(handle, in.IPPROTO_TCP, SocketOptions.TcpKeepCnt)
         yield Some(TCPKeepAlive(idle.seconds, intvl.seconds, count))
 
   // onLoop touches no emile handle, so routing alone is the contract and no liveness guard applies.
   // The thunk's Left is the E arm; a NonFatal throw, or a routing failure when the loop is gone, is the
   // EmileError.IO arm.
-  private def runOnLoop[E <: Throwable, A](socket: StreamSocketState, thunk: => Either[E, A]): EmIO[EmileError.IO | E, A] =
+  private def runOnLoop[E <: Throwable, A](socket: StreamSocketState, thunk: => Either[E, A]): Eff[EmileError.IO | E, A] =
     // Guard the socket's liveness like every other operation: once released, onLoop declines rather than
     // running loop-thread code against a torn-down socket context.
     val closed: Either[EmileError.IO | E, A] = Left(EmileError.IO.AlreadyClosed)
-    EffIO.lift(Routing.onOwner(poller(socket))(LiveHandle.tryUse(socket.live, closed)(_ => guardThunk(thunk))).handleError(faultLeft))
+    Eff.lift(Routing.onOwner(poller(socket))(LiveHandle.tryUse(socket.live, closed)(_ => guardThunk(thunk))).handleError(faultLeft))
 
   private def guardThunk[E <: Throwable, A](thunk: => Either[E, A]): Either[EmileError.IO | E, A] =
     try thunk

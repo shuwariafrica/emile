@@ -20,7 +20,7 @@ import java.io.FileOutputStream
 import java.nio.file.Path
 import scala.concurrent.duration.*
 
-import boilerplate.effect.EffIO
+import boilerplate.effect.Eff
 import cats.effect.IO
 import cats.effect.Resource
 import fs2.Chunk
@@ -29,7 +29,7 @@ import com.comcast.ip4s.Ipv4Address
 import com.comcast.ip4s.Port
 import com.comcast.ip4s.SocketAddress
 
-// Covers a server streaming a temp file to the peer two ways: [[Socket.sendFile]] (kernel
+// Covers a server streaming a temp file to the peer two ways: `Socket.sendFile` (kernel
 // `uv_fs_sendfile`) and the backpressure-correct `OpenFile.reads.through(socket.writes)`.
 final class TCPSendFileSpec extends EmileSuite:
 
@@ -41,8 +41,7 @@ final class TCPSendFileSpec extends EmileSuite:
     val program: IO[Unit] =
       TCP
         .bind(anyLoopback)
-        .widen[EmileError]
-        .use(server => EffIO.liftF(sendFileRoundTrip(server, content)))
+        .use(server => sendFileRoundTrip(server, content))
         .absolve
     program.timeout(5.seconds)
   }
@@ -52,8 +51,7 @@ final class TCPSendFileSpec extends EmileSuite:
     val program: IO[Unit] =
       TCP
         .bind(anyLoopback)
-        .widen[EmileError]
-        .use(server => EffIO.liftF(readsThroughRoundTrip(server, content)))
+        .use(server => readsThroughRoundTrip(server, content))
         .absolve
     program.timeout(5.seconds)
   }
@@ -65,7 +63,6 @@ final class TCPSendFileSpec extends EmileSuite:
     val srvWork: IO[Unit] =
       OpenFile
         .open(path)
-        .widen[EmileError]
         .use(file =>
           server.accepted
             .evalMap(_.use(socket => socket.sendFile(file, 0L, content.length.toLong)))
@@ -78,14 +75,11 @@ final class TCPSendFileSpec extends EmileSuite:
     val cliWork: IO[Unit] =
       TCP
         .connect(server.address)
-        .widen[EmileError]
         .use(socket =>
-          EffIO.liftF(
-            for
-              chunk <- socket.readN(content.length).absolve
-              _ <- IO(assertEquals(chunk.toList, content.toList))
-            yield ()
-          )
+          for
+            chunk <- socket.readN(content.length).absolve
+            _ <- IO(assertEquals(chunk.toList, content.toList))
+          yield ()
         )
         .absolve
 
@@ -99,7 +93,6 @@ final class TCPSendFileSpec extends EmileSuite:
     val srvWork: IO[Unit] =
       OpenFile
         .open(path)
-        .widen[EmileError]
         .use(file =>
           server.accepted
             .evalMap(_.use(socket => file.reads.through(socket.writes).compile.drain.flatMap(_ => socket.endOfOutput)))
@@ -112,14 +105,11 @@ final class TCPSendFileSpec extends EmileSuite:
     val cliWork: IO[Unit] =
       TCP
         .connect(server.address)
-        .widen[EmileError]
         .use(socket =>
-          EffIO.liftF(
-            for
-              echo <- socket.reads.compile.to(Chunk).absolve
-              _ <- IO(assertEquals(echo.toList, content.toList))
-            yield ()
-          )
+          for
+            echo <- socket.reads.compile.to(Chunk).absolve
+            _ <- IO(assertEquals(echo.toList, content.toList))
+          yield ()
         )
         .absolve
 
@@ -132,8 +122,7 @@ final class TCPSendFileSpec extends EmileSuite:
       .use(path =>
         TCP
           .bind(anyLoopback)
-          .widen[EmileError]
-          .use(server => EffIO.liftF(conflictEcho(server, path, content)))
+          .use(server => conflictEcho(server, path, content))
           .absolve
       )
       .timeout(10.seconds)
@@ -144,28 +133,24 @@ final class TCPSendFileSpec extends EmileSuite:
     // in flight (its callback fires only once every byte drains), so a concurrent sendFile observes it.
     val big: Chunk[Byte] = Chunk.array(new Array[Byte](32 * 1024 * 1024))
     val srvWork: IO[Unit] =
-      server.accepted.evalMap(_.use(_ => EffIO.liftF(IO.sleep(3.seconds)))).head.compile.drain.absolve
+      server.accepted.evalMap(_.use(_ => IO.sleep(3.seconds))).head.compile.drain.absolve
 
     val cliWork: IO[Unit] =
       TCP
         .connect(server.address)
-        .widen[EmileError]
         .use(socket =>
           OpenFile
             .open(path)
-            .widen[EmileError]
             .use(file =>
-              EffIO.liftF(
-                for
-                  writer <- socket.write(big).absolve.start
-                  _ <- IO.sleep(200.millis)
-                  result <- socket.sendFile(file, 0L, content.length.toLong).either
-                  _ <- writer.cancel
-                  _ <- IO(result match
-                         case Left(EmileError.IO.ConflictingOperation) => ()
-                         case other => fail(s"expected ConflictingOperation, got: $other"))
-                yield ()
-              )
+              for
+                writer <- socket.write(big).absolve.start
+                _ <- IO.sleep(200.millis)
+                result <- socket.sendFile(file, 0L, content.length.toLong).either.absolve
+                _ <- writer.cancel
+                _ <- IO(result match
+                       case Left(EmileError.IO.ConflictingOperation) => ()
+                       case other => fail(s"expected ConflictingOperation, got: $other"))
+              yield ()
             )
         )
         .absolve
@@ -179,8 +164,7 @@ final class TCPSendFileSpec extends EmileSuite:
       .use(path =>
         TCP
           .bind(anyLoopback)
-          .widen[EmileError]
-          .use(server => EffIO.liftF(halfCloseConflictEcho(server, path, content)))
+          .use(server => halfCloseConflictEcho(server, path, content))
           .absolve
       )
       .timeout(10.seconds)
@@ -191,26 +175,22 @@ final class TCPSendFileSpec extends EmileSuite:
     // live peer. endOfOutput's FIN would truncate a raw-fd sendFile, so the half-close terminally excludes
     // it: a later sendFile must fail fast rather than send bytes after the FIN.
     val srvWork: IO[Unit] =
-      server.accepted.evalMap(_.use(_ => EffIO.liftF(IO.sleep(2.seconds)))).head.compile.drain.absolve
+      server.accepted.evalMap(_.use(_ => IO.sleep(2.seconds))).head.compile.drain.absolve
 
     val cliWork: IO[Unit] =
       TCP
         .connect(server.address)
-        .widen[EmileError]
         .use(socket =>
           OpenFile
             .open(path)
-            .widen[EmileError]
             .use(file =>
-              EffIO.liftF(
-                for
-                  _ <- socket.endOfOutput.absolve
-                  result <- socket.sendFile(file, 0L, content.length.toLong).either
-                  _ <- IO(result match
-                         case Left(EmileError.IO.ConflictingOperation) => ()
-                         case other => fail(s"expected ConflictingOperation, got: $other"))
-                yield ()
-              )
+              for
+                _ <- socket.endOfOutput.absolve
+                result <- socket.sendFile(file, 0L, content.length.toLong).either.absolve
+                _ <- IO(result match
+                       case Left(EmileError.IO.ConflictingOperation) => ()
+                       case other => fail(s"expected ConflictingOperation, got: $other"))
+              yield ()
             )
         )
         .absolve
