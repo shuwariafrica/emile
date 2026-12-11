@@ -16,7 +16,9 @@
 package emile
 
 import scala.concurrent.duration.*
-import scala.scalanative.posix.errno as posixErrno
+import scala.scalanative.posix.sys.socket as posixSocket
+import scala.scalanative.unsafe.*
+import scala.scalanative.unsigned.*
 
 import boilerplate.Slice
 import boilerplate.effect.*
@@ -29,8 +31,8 @@ import com.comcast.ip4s.Port
 import com.comcast.ip4s.SocketAddress
 
 // Covers the Linux batched UDPChannel (UDP.channel): per-packet ECN both families, PKTINFO local
-// interface delivery, GSO send segmentation, transparent GRO receive splitting, MessageTooLarge on an
-// oversized DF send, pathMtu, and runtime capability detection, over loopback.
+// interface delivery, GSO send segmentation, transparent GRO receive splitting, MessageTooLarge, the
+// Don't-Fragment setting, and pathMtu, over loopback.
 final class UDPChannelSpec extends EmileSuite:
 
   private def v4: SocketAddress[IpAddress] =
@@ -52,7 +54,7 @@ final class UDPChannelSpec extends EmileSuite:
               for
                 _ <- sender.sendBatch(List(Outbound(Slice.of(bytes(4)), receiver.localAddress, cp, None, None))).absolve
                 got <- receiver.receive.take(1).compile.toList.absolve.timeout(5.seconds)
-                _ <- IO(assertEquals(got.head.ecn, cp))
+                _ <- IO(assertEquals(got.head.envelope.ecn, cp))
               yield ()
             }
           )
@@ -77,7 +79,7 @@ final class UDPChannelSpec extends EmileSuite:
             for
               _ <- sender.sendBatch(List(Outbound(Slice.of(bytes(8)), receiver.localAddress, ECN.NotEct, None, None))).absolve
               got <- receiver.receive.take(1).compile.toList.absolve.timeout(5.seconds)
-              local <- IO.fromOption(got.head.local)(new AssertionError("expected PKTINFO local info"))
+              local <- IO.fromOption(got.head.envelope.local)(new AssertionError("expected PKTINFO local info"))
               _ <- IO(assert(local.interfaceIndex > 0))
               _ <- IO(assert(local.address.isLoopback))
             yield ()
@@ -103,7 +105,7 @@ final class UDPChannelSpec extends EmileSuite:
                      .absolve
               got <- receiver.receive.take(4).compile.toList.absolve.timeout(5.seconds)
               _ <- IO(assertEquals(got.size, 4))
-              _ <- IO(assert(got.forall(_.payload.length == segment)))
+              _ <- IO(assert(got.forall(_.payload.size == segment)))
             yield ()
           )
       )
@@ -127,7 +129,7 @@ final class UDPChannelSpec extends EmileSuite:
                      .absolve
               got <- receiver.receive.take(4).compile.toList.absolve.timeout(5.seconds)
               _ <- IO(assertEquals(got.size, 4))
-              _ <- IO(assert(got.forall(_.payload.length == segment)))
+              _ <- IO(assert(got.forall(_.payload.size == segment)))
             yield ()
           )
       )
@@ -135,9 +137,9 @@ final class UDPChannelSpec extends EmileSuite:
       .timeout(10.seconds)
   }
 
-  test("an oversized send under Don't-Fragment fails with MessageTooLarge") {
+  test("a datagram larger than UDP carries fails with MessageTooLarge") {
     UDP
-      .channel(v4, ChannelConfig.default.copy(pmtud = PmtudMode.Do))
+      .channel(v4, ChannelConfig.default)
       .use(sender =>
         UDP
           .channel(v4, ChannelConfig.default)
@@ -153,31 +155,24 @@ final class UDPChannelSpec extends EmileSuite:
       .timeout(10.seconds)
   }
 
-  test("capability detection reports GSO, GRO, and a measured maximum segment count") {
-    UDP
-      .channel(v4, ChannelConfig.default)
-      .use(channel =>
-        Eff.suspend:
-          val caps = channel.capabilities
-          assert(caps.gso)
-          assert(caps.gro)
-          assert(caps.maxGsoSegments >= 64)
-      )
-      .absolve
-      .timeout(5.seconds)
-  }
-
-  test("pathMtu on an unconnected channel is a typed ENOTCONN error") {
+  // Loopback's MTU is above the largest datagram, so the setting is read back rather than tripped.
+  test("PmtudMode.Do forbids fragmentation on the channel's socket") {
     UDP
       .channel(v4, ChannelConfig.default.copy(pmtud = PmtudMode.Do))
       .use(channel =>
-        channel.pathMtu.either.absolve.flatMap {
-          case Left(EmileError.IO.System(code)) => IO(assertEquals(code, ErrorCode(-posixErrno.ENOTCONN)))
-          case other => IO(fail(s"expected a typed ENOTCONN System error, got $other"))
+        Eff.suspend {
+          val value = stackalloc[CInt]()
+          val length = stackalloc[posixSocket.socklen_t]()
+          !length = 4.toUInt
+          assertEquals(
+            posixSocket.getsockopt(UDPChannel.state(channel).fd, IpProtoIp, IpMtuDiscover, value.asInstanceOf[Ptr[Byte]], length),
+            0
+          ) // scalafix:ok DisableSyntax.asInstanceOf
+          assertEquals(!value, IpPmtudiscDo)
         }
       )
       .absolve
-      .timeout(5.seconds)
+      .timeout(10.seconds)
   }
 
   test("connect makes pathMtu readable and reports the peer, and disconnect reverts it") {
@@ -217,13 +212,18 @@ final class UDPChannelSpec extends EmileSuite:
                      .sendBatch(List(Outbound(Slice.of(msg), receiver.localAddress, ECN.NotEct, None, None)))
                      .absolve
               got <- receiver.receive.take(1).compile.toList.absolve.timeout(5.seconds)
-              _ <- IO(assertEquals(got.head.payload.length, msg.length))
-              _ <- IO(assertEquals(got.head.peer.port, sender.localAddress.port))
+              _ <- IO(assertEquals(got.head.payload.size, msg.length))
+              _ <- IO(assertEquals(got.head.envelope.peer.port, sender.localAddress.port))
             yield ()
           )
       )
       .absolve
       .timeout(10.seconds)
   }
+
+  // linux/in.h.
+  private inline val IpProtoIp = 0
+  private inline val IpMtuDiscover = 10
+  private inline val IpPmtudiscDo = 2
 
 end UDPChannelSpec

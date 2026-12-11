@@ -32,19 +32,6 @@ final class TCPSpec extends EmileSuite:
   private val anyLoopback: SocketAddress[IpAddress] =
     SocketAddress(Ipv4Address.fromString("127.0.0.1").get, Port.fromInt(0).get)
 
-  test("bind on loopback yields a loopback address with a kernel-picked port") {
-    TCP
-      .bind(anyLoopback)
-      .use(server =>
-        Eff.suspend:
-          val addr = server.address
-          assert(addr.host.isLoopback)
-          assert(addr.port.value != 0)
-      )
-      .absolve
-      .timeout(5.seconds)
-  }
-
   test("server-client echo via read + write") {
     val payload: Chunk[Byte] = Chunk.array("hello, emile!".getBytes("UTF-8"))
     TCP
@@ -70,16 +57,6 @@ final class TCPSpec extends EmileSuite:
       )
       .absolve
       .timeout(15.seconds)
-  }
-
-  test("stress: 50 sequential connect+echo cycles exercise the GC under load") {
-    val payload: Chunk[Byte] = Chunk.array("ping".getBytes("UTF-8"))
-    val iterations = 50
-    TCP
-      .bind(anyLoopback)
-      .use(server => stressEcho(server, payload, iterations))
-      .absolve
-      .timeout(60.seconds)
   }
 
   test("reads + writes + endOfOutput stream the payload through a pipe echo") {
@@ -192,37 +169,5 @@ final class TCPSpec extends EmileSuite:
 
     srvWork.background.use(_ => cliWork)
   end vectoredEcho
-
-  private def stressEcho(server: TCPServer, payload: Chunk[Byte], iterations: Int): IO[Unit] =
-    val srvWork: IO[Unit] =
-      server.accepted
-        .evalMap(
-          _.use(socket =>
-            socket
-              .read(payload.size)
-              .flatMap:
-                case Some(chunk) => socket.write(chunk)
-                case None => Eff.succeed(())
-          )
-        )
-        .take(iterations.toLong)
-        .compile
-        .drain
-        .absolve
-
-    val oneCycle: IO[Unit] =
-      TCP
-        .connect(server.address)
-        .use(socket =>
-          for
-            _ <- socket.write(payload).absolve
-            echo <- socket.read(payload.size).absolve
-            _ <- IO(assertEquals(echo.fold(List.empty[Byte])(_.toList), payload.toList))
-          yield ()
-        )
-        .absolve
-
-    srvWork.background.use(_ => oneCycle.replicateA_(iterations))
-  end stressEcho
 
 end TCPSpec

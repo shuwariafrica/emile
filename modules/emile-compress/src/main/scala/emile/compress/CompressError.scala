@@ -24,7 +24,6 @@ import boilerplate.TypedError
   *
   * The named cases live in [[CompressError$ CompressError]].
   */
-@scala.annotation.internal.sharable
 sealed abstract class CompressError(message: String, cause: Option[Throwable]) extends TypedError(message, cause)
 
 /** The [[CompressError]] cases: [[CompressError.Malformed Malformed]] (a corrupt or unsupported

@@ -15,19 +15,38 @@
  */
 package emile
 
+import fs2.Chunk
 import com.comcast.ip4s.IpAddress
+import com.comcast.ip4s.MacAddress
 
 /** One address bound to a network interface, from [[Net$ Net]].interfaces. An interface appears
   * once per bound address, so a dual-stack interface yields several entries sharing a `name`.
   *
-  * @param mac the hardware address as colon-separated hex, absent where the interface has none (for
-  *   example the loopback interface)
+  * @param link the interface's link-layer address as its link reports it, absent where the link
+  *   reports none
   * @param internal whether the interface is a loopback
   */
 final case class InterfaceAddress(
   name: String,
-  mac: Option[String],
+  link: Option[LinkAddress],
   internal: Boolean,
   address: IpAddress,
   netmask: IpAddress
 ) derives CanEqual
+
+/** An interface's link-layer address as its link reports it: a MAC where the link addresses by a
+  * six-octet EUI-48, otherwise the link's kind and the octets it reports, however many. Two
+  * addresses with the same octets are equal.
+  */
+enum LinkAddress derives CanEqual:
+  case MAC(address: MacAddress)
+  case Other(kind: LinkKind, octets: Chunk[Byte])
+
+/** The technology of an interface's link, as far as its address is concerned. */
+enum LinkKind derives CanEqual:
+  case Ethernet, Loopback, Tunnel, InfiniBand, PointToPoint, IEEE802154, CAN, NoAddress
+
+  /** A kind the platform reports that emile does not name, with the platform's own number for it
+    * (Linux: `ARPHRD_*`).
+    */
+  case Unlisted(code: Int)

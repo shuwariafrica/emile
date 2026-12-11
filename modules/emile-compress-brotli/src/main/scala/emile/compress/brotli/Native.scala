@@ -19,6 +19,7 @@ import scala.scalanative.libc.string
 import scala.scalanative.unsafe.*
 import scala.scalanative.unsigned.*
 
+import boilerplate.Read
 import boilerplate.Slice
 import fs2.Chunk
 
@@ -58,7 +59,7 @@ private[brotli] object Native:
 
   // Compress `input` under `op` (process per chunk, flush at a boundary, finish to close), draining
   // until the input is consumed and the encoder holds no more output.
-  def encode(state: Ptr[Byte], scratchPtr: Ptr[Byte], input: Slice, op: Int): Chunk[Byte] =
+  def encode(state: Ptr[Byte], scratchPtr: Ptr[Byte], input: Slice[Read], op: Int): Chunk[Byte] =
     val availableIn = stackalloc[CSize](); availableIn(0) = input.length.toCSize
     val nextIn = stackalloc[Ptr[Byte]](); nextIn(0) = input.unsafePtr
     val availableOut = stackalloc[CSize]()
@@ -92,7 +93,7 @@ private[brotli] object Native:
   def decode(
     state: Ptr[Byte],
     scratchPtr: Ptr[Byte],
-    input: Slice,
+    input: Slice[Read],
     budget: Budget,
     total0: Long
   ): Either[CompressError, DecodeStep] =
@@ -136,10 +137,6 @@ private[brotli] object Native:
     val array = new Array[Byte](length)
     val _ = string.memcpy(array.atUnsafe(0), scratchPtr, length.toCSize)
     Chunk.array(array)
-
-  def chunkSlice(chunk: Chunk[Byte]): Slice =
-    val arraySlice = chunk.toArraySlice
-    Slice.of(arraySlice.values, arraySlice.offset, arraySlice.length)
 
   private def message(state: Ptr[Byte]): String =
     fromCString(brotli.BrotliDecoderErrorString(brotli.BrotliDecoderGetErrorCode(state)))

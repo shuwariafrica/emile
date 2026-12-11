@@ -34,6 +34,8 @@ object Pid extends OpaqueType[Pid, Int], OpaqueType.Eq[Pid]:
 
   def unwrap(value: Pid): Int = value
 
+  extension (a: Pid) def value: Int = a
+
   protected inline def validate(value: Int): Either[Error, Int] =
     if value >= 0 then Right(value) else Left(ValueCodec.Invalid("process identifier must not be negative"))
 

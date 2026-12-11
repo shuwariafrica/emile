@@ -61,7 +61,7 @@ final private[emile] class SignalSupervisor:
   private def supervisorPoller: LibUVPoller =
     supervisor.get().getOrElse(throw EmileError.Runtime.MissingLibUVPollingSystem) // scalafix:ok DisableSyntax.throw
 
-  private def register(signum: SignalNumber): Resource[IO, UnboundedQueue[IO, Unit]] =
+  private[emile] def register(signum: SignalNumber): Resource[IO, UnboundedQueue[IO, Unit]] =
     Resource.make(
       UnboundedQueue[IO, Unit].flatMap { queue =>
         Routing
@@ -101,7 +101,7 @@ final private[emile] class SignalSupervisor:
       LibUV.uv_close(handle, freeSignalHandleCb)
       throw new OutOfMemoryError("emile: sigaction allocation failed")
     val st = new SignalState(handle, saved)
-    CallbackBridge.store(supervisorPoller, handle, st)
+    Poller.store(supervisorPoller, handle, st)
     st
 
   private def startSignal(signum: SignalNumber, st: SignalState): Unit =
@@ -124,16 +124,17 @@ end SignalSupervisor
 // The state and static C callback shared by every `SignalSupervisor`. `SignalState` lives here, not in the
 // class, so the `uv_signal_cb` can recover it from the handle's data slot while capturing no instance - a
 // `CFuncPtr` must.
-@scala.annotation.internal.sharable
 private[emile] object SignalSupervisor:
 
   // Per-signum state, touched only on the supervisor loop thread, so its buffer and flag need no
   // synchronisation. The handle and saved-disposition buffer are allocated once and reused across
   // start/stop cycles; the handle is reclaimed by LibUVPoller.close()'s uv_walk sweep, the small
   // disposition buffer only at runtime exit.
-  final private class SignalState(val handle: Ptr[Byte], val saved: Ptr[Byte]):
+  final private class SignalState(val handle: Ptr[Byte], val saved: Ptr[Byte]) extends Callback:
     val subscribers: mutable.ListBuffer[UnboundedQueue[IO, Unit]] = mutable.ListBuffer.empty
     var installed: Boolean = false // scalafix:ok DisableSyntax.var
+    // A broadcast fails no operation of its own: a subscriber the throw skipped hears the next one.
+    def fault(t: Throwable): Unit = ()
 
   // scalafix:off DisableSyntax
 
@@ -141,13 +142,16 @@ private[emile] object SignalSupervisor:
     if rc != 0 then throw EmileError.Runtime.System(ErrorCode(rc))
 
   // uv_signal_cb on the supervisor loop thread. A static val capturing no instance, as a CFuncPtr must:
-  // it recovers the per-signum state from the handle's data slot - which carries this runtime's
+  // it finds the per-signum state through the handle's token - which carries this runtime's
   // subscribers - and broadcasts. libuv passes the handle it called back on, so no signum lookup is
   // needed.
   private val signalCb: LibUV.SignalCB = (handle: Ptr[Byte], _: Int) =>
-    CallbackBridge.load[SignalState](handle).subscribers.foreach(_.unsafeOffer(()))
+    Poller.enter(handle)(()) {
+      case st: SignalState => st.subscribers.foreach(_.unsafeOffer(()))
+      case _ => ()
+    }
 
-  private val freeSignalHandleCb: LibUV.CloseCB = (handle: Ptr[Byte]) => stdlib.free(handle)
+  private val freeSignalHandleCb: LibUV.CloseCB = Routing.freeHandleCb
 
   // scalafix:on DisableSyntax
 

@@ -20,6 +20,7 @@ import scala.scalanative.libc.string
 import scala.scalanative.unsafe.*
 import scala.scalanative.unsigned.*
 
+import boilerplate.Read
 import boilerplate.Slice
 import fs2.Chunk
 
@@ -48,7 +49,7 @@ private[zlib] object Native:
 
   // Compress `input` under `flush` (Z_NO_FLUSH per chunk, Z_SYNC_FLUSH to emit a block boundary,
   // Z_FINISH to close the stream), draining until the codec stops filling the scratch.
-  def deflate(stream: Ptr[ZngStream], scratchPtr: Ptr[Byte], input: Slice, flush: Int): Chunk[Byte] =
+  def deflate(stream: Ptr[ZngStream], scratchPtr: Ptr[Byte], input: Slice[Read], flush: Int): Chunk[Byte] =
     stream._1 = input.unsafePtr
     stream._2 = input.length.toUInt
     deflateLoop(stream, scratchPtr, flush, Chunk.empty[Byte])
@@ -68,7 +69,7 @@ private[zlib] object Native:
   def inflate(
     stream: Ptr[ZngStream],
     scratchPtr: Ptr[Byte],
-    input: Slice,
+    input: Slice[Read],
     budget: Budget,
     total0: Long
   ): Either[CompressError, InflateStep] =
@@ -105,10 +106,6 @@ private[zlib] object Native:
     val array = new Array[Byte](length)
     val _ = string.memcpy(array.atUnsafe(0), scratchPtr, length.toCSize)
     Chunk.array(array)
-
-  def chunkSlice(chunk: Chunk[Byte]): Slice =
-    val arraySlice = chunk.toArraySlice
-    Slice.of(arraySlice.values, arraySlice.offset, arraySlice.length)
 
   private def message(stream: Ptr[ZngStream], code: Int): String =
     val text = stream._7

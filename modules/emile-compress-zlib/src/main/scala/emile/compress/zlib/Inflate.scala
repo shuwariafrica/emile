@@ -15,18 +15,22 @@
  */
 package emile.compress.zlib
 
+import scala.language.experimental.captureChecking
 import scala.scalanative.unsafe.*
 
+import boilerplate.Read
 import boilerplate.Slice
 import boilerplate.effect.Eff
 import boilerplate.effect.EffResource
 import boilerplate.stream.EffPipe
+import boilerplate.stream.toSlice
 import cats.effect.IO
 import fs2.Chunk
 import fs2.Stream
 
 import emile.compress.Budget
 import emile.compress.CompressError
+import emile.compress.Decoding
 
 /** Streaming DEFLATE decompression over zlib-ng, expecting the [[Framing]] the parameters name and
   * enforcing their [[Budget]] on the output. The Level-1 [[Inflate.decompress]] pipe decompresses a
@@ -34,7 +38,8 @@ import emile.compress.CompressError
   * permessage-deflate drives with [[Inflate.Session.reset]] per message.
   *
   * Decompression fails with a [[CompressError]] on a corrupt stream, a premature end, or a budget
-  * breach.
+  * breach. Every decompressing call runs on emile's offload lane: what it costs is what the sender
+  * of the bytes chose.
   */
 object Inflate:
 
@@ -50,17 +55,17 @@ object Inflate:
     private[zlib] var total: Long = 0L // scalafix:ok DisableSyntax.var
     private[zlib] var finished: Boolean = false // scalafix:ok DisableSyntax.var
 
-    /** Decompress `input`, returning the output it yields and enforcing the [[Budget]] on the
-      * cumulative total across every call.
-      */
-    def update(input: Slice): Eff[CompressError, Chunk[Byte]] =
-      Eff.delay(
-        Native.inflate(stream, scratch, input, budget, total) match
-          case Right(step) =>
-            total = step.total
-            finished = step.finished
-            Right(step.output)
-          case Left(error) => Left(error)
+    // Decompresses the bytes `input` views, for the seam.
+    private[zlib] def updateView(input: Slice[Read]): Eff[CompressError, Chunk[Byte]] =
+      Decoding.run(
+        Eff.delay(
+          Native.inflate(stream, scratch, input, budget, total) match
+            case Right(step) =>
+              total = step.total
+              finished = step.finished
+              Right(step.output)
+            case Left(error) => Left(error)
+        )
       )
 
     /** Reset to an empty LZ77 window and clear the budget tally, so the next message decompresses
@@ -78,6 +83,10 @@ object Inflate:
       Eff.delay(if finished then Right(()) else Left(CompressError.Truncated))
   end Session
 
+  /** The [[Session]]'s update, from [[InflateSeams]]. */
+  object Session:
+    export InflateSeams.*
+
   /** An inflate context, released (freeing the native stream) when the resource closes. */
   def session(params: InflateParams): EffResource[Nothing, Session] =
     EffResource.make[Nothing, Session](acquire(params))(release)
@@ -90,7 +99,7 @@ object Inflate:
       Stream
         .resource(session(params).absolve)
         .flatMap: session =>
-          input.chunks.evalMap(chunk => session.update(Native.chunkSlice(chunk))).flatMap(Stream.chunk) ++
+          input.chunks.evalMap(chunk => session.updateView(chunk.toSlice)).flatMap(Stream.chunk) ++
             Stream.exec(session.finishCheck)
 
   private def acquire(params: InflateParams): Eff[Nothing, Session] =

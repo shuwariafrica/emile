@@ -17,6 +17,7 @@ package emile
 
 import scala.concurrent.duration.*
 
+import boilerplate.Read
 import boilerplate.Slice
 import boilerplate.effect.Eff
 import cats.effect.IO
@@ -61,11 +62,11 @@ final class TypedCallbackSpec extends EmileSuite:
   }
 
   test("consume surfaces the application's own error on the union channel") {
-    runReading(socket => socket.consume((_: Slice) => Left(AppError.Malformed(1))).either.absolve)(AppError.Malformed(1))
+    runReading(socket => socket.consume((_: Slice[Read]) => Left(AppError.Malformed(1))).either.absolve)(AppError.Malformed(1))
   }
 
   test("the borrowed read threads the application error from its callback onto the union channel") {
-    runReading(socket => socket.read((_: Slice) => Eff.fail(AppError.Rejected)).either.absolve.map(_.map(_ => ())))(AppError.Rejected)
+    runReading(socket => socket.read((_: Slice[Read]) => Eff.fail(AppError.Rejected)).either.absolve.map(_.map(_ => ())))(AppError.Rejected)
   }
 
   // Serves one chunk from the peer, then runs `read` on the client and asserts the expected union error.

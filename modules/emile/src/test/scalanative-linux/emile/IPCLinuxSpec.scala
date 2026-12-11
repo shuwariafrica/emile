@@ -20,17 +20,16 @@ import java.nio.file.Path
 import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.duration.*
 import scala.scalanative.libc.errno as libcErrno
-import scala.scalanative.libc.string
-import scala.scalanative.posix.sys.socket as posixSocket
 import scala.scalanative.posix.sys.types.gid_t
-import scala.scalanative.posix.sys.un
 import scala.scalanative.posix.unistd
 import scala.scalanative.unsafe.*
 import scala.scalanative.unsigned.*
 
 import boilerplate.effect.Eff
+import boilerplate.testkit.fixtures.*
 import cats.effect.IO
 import cats.effect.Resource
+import cats.syntax.all.*
 import fs2.Chunk
 
 // The IPC forms that are this platform's own: the abstract namespace, which needs no filesystem
@@ -115,6 +114,7 @@ final class IPCLinuxSpec extends EmileSuite:
   }
 
   test("socket permissions are applied before the server accepts, blocking a wider connect") {
+    assume(unistd.geteuid() != 0.toUInt, "root connects whatever the socket's mode")
     // The socket is bound read-only, so a connect - which needs write access - is refused; that the
     // refusal holds inside the server's scope proves the bits were set during acquire, before listening.
     // Relies on the non-root test process (root bypasses the file-permission check).
@@ -133,6 +133,26 @@ final class IPCLinuxSpec extends EmileSuite:
       .timeout(5.seconds)
   }
 
+  // The kernel copies sockaddr_un with its length and would stop at the U+0000, binding another path.
+  test("bind and connect refuse a path holding U+0000 or a lone surrogate") {
+    List("/tmp/emile\u0000x", "/tmp/emile\ud800")
+      .traverse(path =>
+        IPC
+          .bind(IPCAddress.Path(path))
+          .use(_ => Eff.unit)
+          .either
+          .absolve
+          .product(
+            IPC.connect(IPCAddress.Path(path)).use(_ => Eff.unit).either.absolve
+          )
+      )
+      .map(_.foreach {
+        case (Left(EmileError.Bind.InvalidAddress(_)), Left(EmileError.Connect.InvalidAddress(_))) => ()
+        case other => fail(s"expected Bind.InvalidAddress and Connect.InvalidAddress, got: $other")
+      })
+      .timeout(5.seconds)
+  }
+
   test("connect rejects an empty path") {
     IPC
       .connect(IPCAddress.Path(""))
@@ -143,20 +163,6 @@ final class IPCLinuxSpec extends EmileSuite:
         case Left(EmileError.Connect.InvalidAddress(_)) => ()
         case other => fail(s"expected Connect.InvalidAddress, got: $other")
       }
-      .timeout(5.seconds)
-  }
-
-  test("a bound socket refuses a connect until it listens, so the permissions window is unreachable") {
-    // The bind creates the socket file at the umask's mode and the permissions follow before the
-    // listen. Nothing can connect in between - a bound, not-yet-listening Unix socket answers
-    // ECONNREFUSED - which is what makes that window harmless.
-    tempSocketPath
-      .use(path =>
-        IO:
-          val bound = bindWithoutListen(path)
-          try assertEquals(connectErrno(path), ECONNREFUSED)
-          finally unistd.close(bound): Unit
-      )
       .timeout(5.seconds)
   }
 
@@ -185,45 +191,6 @@ final class IPCLinuxSpec extends EmileSuite:
       }
       .timeout(5.seconds)
   }
-
-  // FFI: a bound-but-not-listening socket and a raw connect against it, so the refusal is the
-  // kernel's answer rather than a libuv reading of it.
-  // scalafix:off DisableSyntax
-
-  private inline val ECONNREFUSED = 111
-
-  private def bindWithoutListen(path: String): Int =
-    val fd = posixSocket.socket(posixSocket.AF_UNIX, posixSocket.SOCK_STREAM, 0)
-    assert(fd >= 0, s"socket: ${libcErrno.errno}")
-    // The sockaddr is built in this frame: a stackalloc handed back from a helper dies with it.
-    val addr = stackalloc[un.sockaddr_un]()
-    val length = writeAddress(path, addr)
-    assert(posixSocket.bind(fd, addr.asInstanceOf[Ptr[posixSocket.sockaddr]], length) == 0, s"bind: ${libcErrno.errno}")
-    fd
-
-  private def connectErrno(path: String): Int =
-    val fd = posixSocket.socket(posixSocket.AF_UNIX, posixSocket.SOCK_STREAM, 0)
-    assert(fd >= 0, s"socket: ${libcErrno.errno}")
-    val addr = stackalloc[un.sockaddr_un]()
-    val length = writeAddress(path, addr)
-    val rc = posixSocket.connect(fd, addr.asInstanceOf[Ptr[posixSocket.sockaddr]], length)
-    val failure = libcErrno.errno
-    unistd.close(fd): Unit
-    assert(rc != 0, "a connect to a bound, not-yet-listening socket must not succeed")
-    failure
-
-  private def writeAddress(path: String, addr: Ptr[un.sockaddr_un]): posixSocket.socklen_t =
-    addr._1 = posixSocket.AF_UNIX.toUShort
-    val sunPath = addr.at2.asInstanceOf[Ptr[Byte]]
-    string.memset(sunPath, 0, IPCAddress.SunPathMax.toCSize): Unit
-    val bytes = path.getBytes("UTF-8")
-    var i = 0
-    while i < bytes.length do
-      sunPath(i) = bytes(i)
-      i += 1
-    (2 + bytes.length + 1).toUInt
-
-  // scalafix:on DisableSyntax
 
   private def echoRoundTrip(server: IPCServer, payload: Chunk[Byte]): IO[Unit] =
     val srvWork: IO[Unit] =

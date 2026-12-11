@@ -22,7 +22,6 @@ import scala.scalanative.unsafe.Ptr
 
 // Save and restore of a signal's prior disposition around a `uv_signal_t` installation. `uv_signal_stop`
 // restores `SIG_DFL` rather than what was there before, so the supervisor captures the disposition itself.
-@scala.annotation.internal.sharable
 private[emile] object SignalDisposition:
 
   // scala-native models POSIX sigset_t as a single pointer, so its sigaction struct is far smaller

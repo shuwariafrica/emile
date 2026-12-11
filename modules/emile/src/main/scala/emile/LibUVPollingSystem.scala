@@ -17,6 +17,7 @@ package emile
 
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import scala.collection.concurrent.TrieMap
 import scala.concurrent.ExecutionContext
@@ -28,7 +29,9 @@ import cats.effect.unsafe.PollingContext
 import cats.effect.unsafe.PollingSystem
 import cats.effect.unsafe.metrics.PollerMetrics
 
+import emile.unsafe.LibUVFloor
 import emile.unsafe.LibUVPoller
+import emile.unsafe.SigPipe
 import emile.unsafe.SignalSupervisor
 
 /** The `cats.effect` [[cats.effect.unsafe.PollingSystem PollingSystem]] that plugs a libuv loop
@@ -76,7 +79,16 @@ final class LibUVPollingSystem private (config: LoopConfig, offloadParallelism: 
     context = ctx
     new LibUVPollingSystem.Access(ctx, signals, offloadLane, pollers)
 
+  // Whether this system has made a poller yet; the first does the process-wide preparation.
+  private val started: AtomicBoolean = new AtomicBoolean(false)
+
   def makePoller(): LibUVPoller =
+    // libuv's worker threads write files and run nothing else, so they hold SIGPIPE off for life.
+    // Where libuv cannot be asked to start them the pool starts lazily as before, and a filesystem
+    // write to a broken pipe raises SIGPIPE on it: the outcome without this step.
+    if started.compareAndSet(false, true) then
+      LibUVFloor.require()
+      SigPipe.prepareThreadpool(): Unit
     val p = new LibUVPoller(config, drives)
     signals.electSupervisor(p)
     pollers.put(p, ()): Unit

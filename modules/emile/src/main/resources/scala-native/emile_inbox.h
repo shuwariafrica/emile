@@ -1,5 +1,5 @@
-/* The post entry of an emile Inbox - the crossing an embedding host's C posts a message through.
- * The pointer to pass is what `Inbox.unsafeHandle` yields on the Scala side. */
+/* The post entry of an emile CInbox - the crossing an embedding host's C posts a message through.
+ * The pointer to pass is what `CInbox.unsafeHandle` yields on the Scala side. */
 #ifndef EMILE_INBOX_H
 #define EMILE_INBOX_H
 

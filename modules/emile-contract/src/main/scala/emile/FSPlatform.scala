@@ -15,11 +15,17 @@
  */
 package emile
 
+import java.nio.file.Path
 import scala.scalanative.unsafe.Ptr
+
+import boilerplate.effect.Eff
 
 // The filesystem operations and watch facts this platform serves, exported into FS. `watchCaps` is
 // read once per started watcher and stored on it, so an arm whose backend is chosen per path
-// answers for that watcher rather than for the platform.
+// answers for that watcher rather than for the platform. `statfsOf` gives every field of
+// FileSystemInfo from the platform's own record, off the loop.
 private[emile] object FSPlatform:
 
   private[emile] def watchCaps(handle: Ptr[Byte]): WatchCaps = ???
+
+  private[emile] def statfsOf(path: Path): Eff[EmileError.IO, FileSystemInfo] = ???

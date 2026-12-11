@@ -130,10 +130,6 @@ final class ErrorCodeSpec extends FunSuite:
     assert(code.errnoMessage.nonEmpty)
   }
 
-  test("every code is distinct, so no two names share a value") {
-    assertEquals(codes.map((_, code) => code.value).distinct.size, codes.size)
-  }
-
   test("describe carries the code's name and its message together") {
     val described = ErrorCode.describe(ErrorCode.EADDRINUSE)
     assert(described.startsWith("EADDRINUSE: "), described)

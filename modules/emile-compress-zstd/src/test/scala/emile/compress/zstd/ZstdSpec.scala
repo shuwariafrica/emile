@@ -15,16 +15,25 @@
  */
 package emile.compress.zstd
 
+import scala.annotation.internal.sharable
+
 import boilerplate.Slice
+import boilerplate.effect.Eff
 import cats.effect.IO
+import cats.effect.unsafe.IORuntime
 import fs2.Stream
 
+import emile.Emile
+import emile.LoopConfig
 import emile.compress.Budget
 import emile.compress.CompressError
 
 // Round-trips both surfaces across several levels, exercises the budget guard arms and the
 // corrupt/truncated failures, and proves the windowLogMax memory cap refuses an over-large window.
 final class ZstdSpec extends munit.CatsEffectSuite:
+
+  // A codec places its heavy calls on emile's offload lane, which only emile's runtime has.
+  implicit override lazy val munitIORuntime: IORuntime = ZstdSpec.runtime
 
   private def sample(size: Int): Array[Byte] =
     Array.tabulate(size)(i => (32 + (i * 31 + (i / 7)) % 90).toByte)
@@ -38,7 +47,9 @@ final class ZstdSpec extends munit.CatsEffectSuite:
   private def decompressed(params: ZstdDecodeParams, input: Vector[Byte]): IO[Vector[Byte]] =
     Stream.emits(input).through(Decoder.decompress(params)).compile.toVector.absolve
 
-  for level <- List(1, 3, 19) do
+  // Level 1 is a setting the placement rule keeps cheap calls of on the loop, 19 one it sends
+  // block completions of to the lane.
+  for level <- List(1, 19) do
     test(s"pipe round-trip at level $level") {
       val data = sample(20000)
       compressed(ZstdParams(level), data)
@@ -80,13 +91,28 @@ final class ZstdSpec extends munit.CatsEffectSuite:
     }
   }
 
-  test("budget: a small ceiling aborts a highly compressible stream mid-decode") {
+  // The ceiling is the decoder's own: the bomb, fed in small chunks so earlier calls hand on their
+  // output, is refused before the output past the ceiling exists, not after.
+  test("budget: a small ceiling refuses a highly compressible stream before emitting past it") {
     val data = Array.fill(1 << 20)(0.toByte)
     compressed(ZstdParams.default, data).flatMap { bytes =>
-      decompressed(ZstdDecodeParams(Budget.bytes(1024)), bytes).attempt.map {
-        case Left(_: CompressError.BudgetExceeded) => ()
-        case other => fail(s"expected BudgetExceeded, got $other")
-      }
+      val emitted = new java.util.concurrent.atomic.AtomicLong(0L)
+      Stream
+        .emits(bytes)
+        .chunkLimit(64)
+        .flatMap(Stream.chunk)
+        .through(Decoder.decompress(ZstdDecodeParams(Budget.bytes(1024))))
+        .chunks
+        .evalTap(chunk => Eff.suspend(emitted.addAndGet(chunk.size.toLong): Unit))
+        .compile
+        .drain
+        .absolve
+        .attempt
+        .map {
+          case Left(_: CompressError.BudgetExceeded) =>
+            assert(emitted.get() <= 1024L, s"${emitted.get()} bytes emitted under a 1024-byte ceiling")
+          case other => fail(s"expected BudgetExceeded, got $other")
+        }
     }
   }
 
@@ -121,3 +147,11 @@ final class ZstdSpec extends munit.CatsEffectSuite:
     }
   }
 end ZstdSpec
+
+object ZstdSpec:
+  // One emile runtime for the suite, which synchronises its own state; a shutdown hook releases it
+  // when the test binary exits.
+  @sharable lazy val runtime: IORuntime =
+    val rt = Emile.unsafeRuntime(LoopConfig.default)
+    java.lang.Runtime.getRuntime.addShutdownHook(new Thread(() => rt.shutdown(), "emile-test-shutdown"))
+    rt

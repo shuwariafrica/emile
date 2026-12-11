@@ -15,7 +15,7 @@
  */
 package emile
 
-// Net.interfaces: the loopback is present, internal, address-parsed, and has no hardware address.
+// Net.interfaces: the loopback is present, internal, address-parsed, and its link is a loopback's.
 final class NetSpec extends EmileSuite:
 
   test("interfaces enumerates the host's addresses, including an internal loopback") {
@@ -23,9 +23,16 @@ final class NetSpec extends EmileSuite:
       assert(interfaces.nonEmpty, "no interface addresses enumerated")
       val loopback = interfaces.filter(_.internal)
       assert(loopback.nonEmpty, "no internal (loopback) interface found")
-      assert(loopback.forall(_.mac.isEmpty), "loopback reported a hardware address")
+      assert(
+        loopback.forall(_.link.exists {
+          case LinkAddress.Other(LinkKind.Loopback, _) => true
+          case _ => false
+        }),
+        s"a loopback's link is not a loopback's: ${loopback.map(_.link)}"
+      )
       assert(
         loopback.exists(i => i.address.toString == "127.0.0.1" || i.address.toString == "::1"),
         "no loopback address parsed to 127.0.0.1 or ::1"
       )
   }
+end NetSpec

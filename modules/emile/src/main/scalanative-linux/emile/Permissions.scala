@@ -35,6 +35,8 @@ object RWX extends OpaqueType[RWX, Int]:
 
   def unwrap(value: RWX): Int = value
 
+  extension (a: RWX) def value: Int = a
+
   protected inline def validate(value: Int): Either[Error, Int] =
     if value >= 0 && value <= 7 then Right(value)
     else Left(ValueCodec.Invalid("a mode position must be in 0..7"))
@@ -98,6 +100,8 @@ object Permissions extends OpaqueType[Permissions, Int], OpaqueType.Eq[Permissio
   protected inline def wrap(value: Int): Permissions = value
 
   def unwrap(value: Permissions): Int = value
+
+  extension (a: Permissions) def value: Int = a
 
   protected inline def validate(value: Int): Either[Error, Int] =
     if value >= 0 && value <= MaxValue then Right(value)

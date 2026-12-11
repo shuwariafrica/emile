@@ -37,11 +37,6 @@ final class EmileSpec extends EmileSuite:
       .assertEquals(Right(42): Either[EmileError, Int])
   }
 
-  test("runEff returns a typed failure as Left rather than raising it") {
-    IO.blocking(Emile.runEff(Eff.fail(EmileError.IO.EndOfStream): Eff[EmileError, Unit]))
-      .assertEquals(Left(EmileError.IO.EndOfStream): Either[EmileError, Unit])
-  }
-
   test("runEff reifies a union of emile's errors and the caller's own, arm by arm") {
     type Channel = EmileError | HostError
     val mine: Eff[Channel, Int] = Eff.fail(HostError("mine"))

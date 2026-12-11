@@ -26,3 +26,9 @@ enum OnExit derives CanEqual:
 
 // Built by `ProcessPlatform.decodeStatus` and read back through the arm's own accessors.
 final class ExitStatus
+
+// A config's settings only a supervised child honours; each arm declares its own.
+final class ProcessSettings
+
+// What the arm keeps of a supervised child.
+final class ProcessChild

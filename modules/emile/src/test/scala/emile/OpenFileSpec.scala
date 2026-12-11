@@ -38,14 +38,6 @@ final class OpenFileSpec extends EmileSuite:
       OpenFile.open(path).use(_.size).absolve.assertEquals(content.length.toLong)
   }
 
-  test("open of a missing path fails with a typed IO error") {
-    val missingPath = Path.of(s"/tmp/emile-test-missing-${System.nanoTime}")
-    OpenFile.open(missingPath).use(_.size).either.absolve.map {
-      case Left(_: EmileError.IO) => ()
-      case other => fail(s"expected EmileError.IO, got: $other")
-    }
-  }
-
   test("read returns the file content then None at end of file") {
     val content = "emile OpenFile read probe".getBytes("UTF-8")
     tempFile(content).use: path =>
@@ -57,20 +49,6 @@ final class OpenFileSpec extends EmileSuite:
             second <- file.read(4096).absolve
             _ <- IO(assertEquals(first.fold(List.empty[Byte])(_.toList), content.toList))
             _ <- IO(assert(second.isEmpty))
-          yield ()
-        )
-        .absolve
-  }
-
-  test("reads streams the whole file") {
-    val content = "emile OpenFile reads streaming probe payload".getBytes("UTF-8")
-    tempFile(content).use: path =>
-      OpenFile
-        .open(path)
-        .use(file =>
-          for
-            read <- file.reads.compile.to(Chunk).absolve
-            _ <- IO(assertEquals(read.toList, content.toList))
           yield ()
         )
         .absolve

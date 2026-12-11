@@ -43,6 +43,12 @@ object PlatformFixtures:
   // A catchable signal no other suite watches, for a test that swaps its disposition.
   val spare: CatchableSignal = ???
 
+  // The signals that reach a process but never a handler.
+  val uncatchable: List[SignalNumber] = ???
+
+  // The ioctl request that sets a terminal's window size (TIOCSWINSZ).
+  val setWindowSize: Int = ???
+
   // Whether `status` is an ordinary exit carrying `code`.
   def exitedWith(status: ExitStatus, code: Int): Boolean = ???
 

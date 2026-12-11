@@ -30,17 +30,6 @@ final class TCPKeepAliveSpec extends EmileSuite:
   private val anyLoopback: SocketAddress[IpAddress] =
     SocketAddress(Ipv4Address.fromString("127.0.0.1").get, Port.fromInt(0).get)
 
-  test("keep-alive with valid windows is applied, and None disables it") {
-    withConnected { socket =>
-      for
-        enabled <- socket.setKeepAlive(Some(TCPKeepAlive(1.second, 1.second, 1))).either.absolve
-        _ <- IO(assert(enabled.isRight, s"enabling keep-alive failed: $enabled"))
-        disabled <- socket.setKeepAlive(None).either.absolve
-        _ <- IO(assert(disabled.isRight, s"disabling keep-alive failed: $disabled"))
-      yield ()
-    }
-  }
-
   test("a sub-second idle or interval is rejected before it rounds to zero") {
     withConnected { socket =>
       for

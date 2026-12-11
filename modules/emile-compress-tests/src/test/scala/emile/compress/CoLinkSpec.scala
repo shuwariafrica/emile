@@ -15,10 +15,15 @@
  */
 package emile.compress
 
+import scala.annotation.internal.sharable
+
 import boilerplate.stream.EffPipe
 import cats.effect.IO
+import cats.effect.unsafe.IORuntime
 import fs2.Stream
 
+import emile.Emile
+import emile.LoopConfig
 import emile.compress.brotli.BrotliDecodeParams
 import emile.compress.brotli.BrotliParams
 import emile.compress.brotli.Decoder as BrotliDecoder
@@ -36,6 +41,9 @@ import emile.compress.zstd.ZstdParams
 // The suite-level co-link guarantee: zlib-ng, brotli, and zstd archives all link into one test
 // binary and each round-trips, proving the vendored families carry no colliding symbols.
 final class CoLinkSpec extends munit.CatsEffectSuite:
+
+  // A codec places its heavy calls on emile's offload lane, which only emile's runtime has.
+  implicit override lazy val munitIORuntime: IORuntime = CoLinkSpec.runtime
 
   private def roundTrip(
     compress: EffPipe[Nothing, Byte, Byte],
@@ -69,3 +77,11 @@ final class CoLinkSpec extends munit.CatsEffectSuite:
     end for
   }
 end CoLinkSpec
+
+object CoLinkSpec:
+  // One emile runtime for the suite, which synchronises its own state; a shutdown hook releases it
+  // when the test binary exits.
+  @sharable lazy val runtime: IORuntime =
+    val rt = Emile.unsafeRuntime(LoopConfig.default)
+    java.lang.Runtime.getRuntime.addShutdownHook(new Thread(() => rt.shutdown(), "emile-test-shutdown"))
+    rt

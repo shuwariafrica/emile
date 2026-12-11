@@ -92,6 +92,9 @@ private[emile] object UDPSys:
   // anyway, but the flag makes the batched drain explicit).
   inline val MSG_DONTWAIT = 0x40
 
+  // send flag: a send to a peer that has gone answers EPIPE rather than raising SIGPIPE at the thread.
+  inline val MSG_NOSIGNAL = 0x4000
+
   export UDPSysExtern.*
 
 end UDPSys

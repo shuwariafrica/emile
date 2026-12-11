@@ -24,6 +24,7 @@ import scala.scalanative.posix.unistd
 import scala.scalanative.unsafe.*
 import scala.scalanative.unsigned.*
 
+import boilerplate.Read
 import boilerplate.Slice
 import boilerplate.effect.Eff
 import cats.effect.IO
@@ -169,7 +170,9 @@ final class TtySpec extends EmileSuite:
           .use { tty =>
             val watch = tty.resizes.take(2).compile.toList.absolve
             // Once the stream has emitted the current size and subscribed for SIGWINCH, resize and raise it.
-            val drive = IO.sleep(300.millis) *> IO(setWinsize(pty.primary, 132, 43)) *> IO(clib.raise(SIGWINCH): Unit)
+            val drive = IO.sleep(300.millis) *> IO(setWinsize(pty.primary, 132, 43)) *> IO(
+              clib.raise(SignalNumber.unwrap(SignalNumber.SIGWINCH)): Unit
+            )
             watch.both(drive).map((sizes, _) => assertEquals(sizes, List(WinSize(80, 24), WinSize(132, 43))))
           }
           .absolve
@@ -197,8 +200,37 @@ final class TtySpec extends EmileSuite:
     }
   }
 
-  // SIGWINCH is not in scala-native's POSIX signal bindings (it is not in POSIX.1); 28 is its Linux value.
-  private inline val SIGWINCH = 28
+  // In raw mode the terminal passes the bytes the primary side writes through unchanged.
+  test("read lends the bytes the terminal received, and consume lends each chunk until the function stops it") {
+    ptyResource.use { pty =>
+      secondaryResource(pty).use { sec =>
+        Tty
+          .open(sec)
+          .use { tty =>
+            tty.raw.use { _ =>
+              for
+                _ <- IO(writeTo(pty.primary, "pong"))
+                read <- tty.read((s: Slice[Read]) => Eff.succeed(new String(s.toArray, "UTF-8"))).absolve
+                _ <- IO(writeTo(pty.primary, "stop"))
+                seen <- IO(new java.lang.StringBuilder)
+                stopped <- tty
+                             .consume((s: Slice[Read]) =>
+                               seen.append(new String(s.toArray, "UTF-8")): Unit
+                               if seen.length >= 4 then Left(TtySpec.Stopped) else Right(())
+                             )
+                             .either
+                             .absolve
+                consumed = (stopped, seen.toString)
+              yield
+                assertEquals(read, Some("pong"))
+                assertEquals(consumed, (Left(TtySpec.Stopped), "stop"))
+            }
+          }
+          .absolve
+          .timeout(5.seconds)
+      }
+    }
+  }
 
   // Holds the master side of a pseudo-terminal pair and the path of its slave side.
   final private class Pty(val primary: Int, val secondaryPath: String)
@@ -246,9 +278,8 @@ final class TtySpec extends EmileSuite:
     unistd.close(readFd): Unit
     unistd.close(writeFd): Unit
 
-  // struct winsize { unsigned short ws_row, ws_col, ws_xpixel, ws_ypixel; }; TIOCSWINSZ is Linux's value.
+  // struct winsize { unsigned short ws_row, ws_col, ws_xpixel, ws_ypixel; }.
   private type Winsize = CStruct4[CUnsignedShort, CUnsignedShort, CUnsignedShort, CUnsignedShort]
-  private inline val TIOCSWINSZ = 0x5414
 
   private def setWinsize(fd: Int, cols: Int, rows: Int): Unit =
     val ws = stackalloc[Winsize]()
@@ -256,7 +287,7 @@ final class TtySpec extends EmileSuite:
     ws._2 = cols.toUShort
     ws._3 = 0.toUShort
     ws._4 = 0.toUShort
-    ioctlLib.ioctl(fd, TIOCSWINSZ, ws.asInstanceOf[Ptr[Byte]]): Unit
+    ioctlLib.ioctl(fd, PlatformFixtures.setWindowSize, ws.asInstanceOf[Ptr[Byte]]): Unit
 
   // The terminal attributes as an opaque byte snapshot: tcgetattr writes struct termios into an
   // over-allocated, zeroed buffer, so a byte comparison (raw differs from cooked, restore equals the
@@ -291,6 +322,10 @@ final class TtySpec extends EmileSuite:
       i += 1
     new String(bytes, "UTF-8")
 
+  private def writeTo(fd: Int, text: String): Unit =
+    val bytes = text.getBytes("UTF-8")
+    assertEquals(unistd.write(fd, bytes.at(0), bytes.length.toCSize).toInt, bytes.length)
+
   // scalafix:on DisableSyntax
 
 end TtySpec
@@ -300,3 +335,7 @@ end TtySpec
 @extern
 private object CTermios:
   def tcgetattr(fd: CInt, buf: Ptr[Byte]): CInt = extern
+
+private object TtySpec:
+  // The function's own error, which stops a consume.
+  case object Stopped extends Exception("stopped") with scala.util.control.NoStackTrace

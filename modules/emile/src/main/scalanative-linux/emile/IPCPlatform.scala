@@ -19,10 +19,9 @@ import scala.scalanative.libc.errno as libcErrno
 import scala.scalanative.posix.sys.stat
 import scala.scalanative.unsafe.CInt
 import scala.scalanative.unsafe.Ptr
-import scala.scalanative.unsafe.Zone
-import scala.scalanative.unsafe.toCString
 import scala.scalanative.unsigned.*
 
+import boilerplate.CText
 import boilerplate.effect.Eff
 import boilerplate.effect.EffResource
 import cats.effect.IO
@@ -42,18 +41,35 @@ private[emile] object IPCPlatform:
   private[emile] def preListen(@annotation.unused handle: Ptr[Byte], address: Matchable, options: IPCOptions): CInt =
     (options.permissions, address) match
       case (Some(permissions), IPCAddress.Path(value)) =>
-        Zone(if stat.chmod(toCString(value), Permissions.unwrap(permissions).toUInt) == 0 then 0 else -libcErrno.errno)
+        // validateBind refused a path C would read as another.
+        CText
+          .of(value)
+          .fold(
+            _ => ErrorCode.EINVAL.value,
+            text => if stat.chmod(text.unsafePtr, Permissions.unwrap(permissions).toUInt) == 0 then 0 else -libcErrno.errno
+          )
       case _ => 0
 
   /** Wrap an already-listening Unix-domain descriptor - one inherited from a service manager, or a
     * socket the process listened on itself - into an [[IPCServer]] on the acquiring worker's loop.
     * The descriptor's ownership passes to the handle and it is closed with the server; the caller
-    * must not close it itself.
+    * must not close it itself. Any other descriptor than a listening Unix stream socket is refused
+    * with [[EmileError.Bind.InvalidDescriptor]], naming what it is, and left as it was.
     */
   def adopt(fd: Int, options: IPCOptions): EffResource[EmileError.Bind, IPCServer] =
     EffResource.make[EmileError.Bind, IPCServer](adoptAcquire(fd, options))(server => StreamServer.release(server))
 
   private def adoptAcquire(fd: Int, options: IPCOptions): Eff[EmileError.Bind, IPCServer] =
+    adoptRefusal(fd).fold(adoptChecked(fd, options))(Eff.fail(_))
+
+  // What IPC.adopt takes, read before the descriptor is touched: a listening Unix stream socket.
+  private def adoptRefusal(fd: Int): Option[EmileError.Bind] =
+    DescriptorKind.readNow(fd) match
+      case Left(code) => Some(EmileError.Bind.System(ErrorCode(code)))
+      case Right(DescriptorKind.Socket(SocketFamily.Unix, SocketType.Stream, true)) => None
+      case Right(found) => Some(EmileError.Bind.InvalidDescriptor(found))
+
+  private def adoptChecked(fd: Int, options: IPCOptions): Eff[EmileError.Bind, IPCServer] =
     Eff.attempt(
       for
         poller <- LibUVPollingSystem.currentPoller

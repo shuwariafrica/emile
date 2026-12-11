@@ -15,6 +15,8 @@
  */
 package emile
 
+import scala.annotation.internal.sharable
+
 import cats.effect.unsafe.IORuntime
 
 import munit.CatsEffectSuite
@@ -26,12 +28,11 @@ abstract class Fs2EmileSuite extends CatsEffectSuite:
   implicit override lazy val munitIORuntime: IORuntime = Fs2EmileSuite.SharedRuntime
 
 // Holds the process-shared libuv IORuntime for Fs2EmileSuite.
-@scala.annotation.internal.sharable
 object Fs2EmileSuite:
 
-  // One libuv `IORuntime` shared across every Fs2EmileSuite; a shutdown hook releases it when
-  // the test binary exits.
-  lazy val SharedRuntime: IORuntime =
+  // One libuv `IORuntime` shared across every Fs2EmileSuite, which synchronises its own state; a
+  // shutdown hook releases it when the test binary exits.
+  @sharable lazy val SharedRuntime: IORuntime =
     val rt = Emile.unsafeRuntime(LoopConfig.default)
     java.lang.Runtime.getRuntime.addShutdownHook(new Thread(() => rt.shutdown(), "emile-fs2-test-shutdown"))
     rt

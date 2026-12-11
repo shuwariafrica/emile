@@ -15,29 +15,39 @@
  */
 package emile.unsafe
 
-import scala.scalanative.libc.stdlib
 import scala.scalanative.unsafe.Ptr
 
-// raw malloc/realloc/free buffer: var pointer and capacity, null-on-OOM checks, OutOfMemoryError throw.
-// scalafix:off DisableSyntax
-// A native byte buffer that grows on demand.
-final private[emile] class ResizableBuffer private (private var buffer: Ptr[Byte], private var capacity: Int):
+import boilerplate.NativeBuffer
+import boilerplate.Read
+import boilerplate.Slice
 
-  // A buffer of at least `size` bytes; a pointer from an earlier `ensure` is invalidated when a later call
-  // grows the buffer.
-  def ensure(size: Int): Ptr[Byte] =
-    if size > capacity then
-      val grown = stdlib.realloc(buffer, size)
-      if grown == null then throw new OutOfMemoryError("emile: native buffer reallocation failed")
-      buffer = grown
-      capacity = size
-    buffer
+// Every region emile lends a view over, or grows, is a collector-managed NativeBuffer held by its
+// owner from allocation to release: a view kept past its lend keeps the bytes reachable and reads
+// the buffer's own bytes or the wipe, never memory handed to another allocation.
+private[emile] object Buffers:
 
-  def free(): Unit = stdlib.free(buffer)
+  // Aligned for any C scalar libuv or the kernel writes into the region.
+  inline val Alignment = 16
 
-private[emile] object ResizableBuffer:
-  def apply(initialSize: Int): ResizableBuffer =
-    val buffer = stdlib.malloc(initialSize)
-    if buffer == null then throw new OutOfMemoryError("emile: native buffer allocation failed")
-    new ResizableBuffer(buffer, initialSize)
-// scalafix:on DisableSyntax
+  def allocate(size: Int): NativeBuffer = NativeBuffer.allocate(size, Alignment)
+
+  // The address C writes into, the buffer first grown to at least `size` bytes. Called only between
+  // lends, where growing is allowed; the address is good until the next grow or free.
+  def address(buffer: NativeBuffer, size: Int): Ptr[Byte] =
+    buffer.grow(size)
+    buffer.use(_.unsafePtr)
+
+  // A read view of the first `n` bytes C wrote, for a lend that outlasts this call (a read's effect).
+  def view(buffer: NativeBuffer, n: Int): Slice[Read] = buffer.use(_.take(n))
+
+  // Runs `f` on a read view of the first `n` bytes C wrote, for the length of the call.
+  inline def lend[A](buffer: NativeBuffer, n: Int)(inline f: Slice[Read] => A): A = buffer.use(v => f(v.take(n)))
+
+  // As `lend`, for the `n` bytes C wrote at `at`, an address inside the buffer: one datagram of a
+  // batched receive.
+  inline def lendAt[A](buffer: NativeBuffer, at: Ptr[Byte], n: Int)(inline f: Slice[Read] => A): A =
+    buffer.use { v =>
+      val from = (at.toLong - v.unsafePtr.toLong).toInt
+      f(v.slice(from, from + n))
+    }
+end Buffers

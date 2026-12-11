@@ -15,43 +15,59 @@
  */
 package emile.compress.brotli
 
+import scala.language.experimental.captureChecking
 import scala.scalanative.unsafe.*
 
+import boilerplate.Read
 import boilerplate.Slice
 import boilerplate.effect.Eff
 import boilerplate.effect.EffResource
 import boilerplate.stream.EffPipe
+import boilerplate.stream.toSlice
 import cats.effect.IO
 import fs2.Chunk
 import fs2.Stream
 
 import emile.compress.CompressError
+import emile.compress.Decoding
+import emile.compress.Placement
 
 /** Streaming brotli compression. The Level-1 [[Encoder.compress]] pipe compresses a whole stream;
   * the Level-2 [[Encoder.session]] exposes the incremental context with an explicit
   * [[Encoder.Session.flush]]. Compression of valid input cannot fail, so both carry an infallible
   * channel.
   *
-  * Brotli has no encoder reset: a fresh message is a fresh session.
+  * Brotli has no encoder reset: a fresh message is a fresh session. A call runs on the calling loop
+  * worker when its measured cost for the work it may do is within about 100 microseconds, and on
+  * emile's offload lane otherwise, a session's first call among them.
   */
 object Encoder:
 
   /** An incremental brotli encoder bound to one native state. Drive it from a single fibre: the
     * state and its output scratch are mutable and hold no internal synchronisation.
     */
-  final class Session private[brotli] (private[brotli] val state: Ptr[Byte], private[brotli] val scratch: Ptr[Byte]):
+  final class Session private[brotli] (
+    private[brotli] val state: Ptr[Byte],
+    private[brotli] val scratch: Ptr[Byte],
+    private[brotli] val placement: Placement
+  ):
 
-    /** Compress `input`, returning whatever output the encoder emits now (it may buffer for ratio). */
-    def update(input: Slice): Eff[Nothing, Chunk[Byte]] =
-      IO(Native.encode(state, scratch, input, BConst.OpProcess))
+    // Compresses the bytes `input` views, for the seam.
+    private[brotli] def updateView(input: Slice[Read]): Eff[Nothing, Chunk[Byte]] =
+      Placement.run(placement, input.length.toLong, ends = false)(Native.encode(state, scratch, input, BConst.OpProcess))
 
     /** Flush pending output at a byte boundary without ending the stream. */
     def flush: Eff[Nothing, Chunk[Byte]] =
-      IO(Native.encode(state, scratch, Slice.of(scratch, 0), BConst.OpFlush))
+      Placement.run(placement, 0L, ends = true)(Native.encode(state, scratch, Slice.of(scratch, 0), BConst.OpFlush))
 
     /** Finish the stream, emitting any remaining output. */
     def finish: Eff[Nothing, Chunk[Byte]] =
-      IO(Native.encode(state, scratch, Slice.of(scratch, 0), BConst.OpFinish))
+      Placement.run(placement, 0L, ends = true)(Native.encode(state, scratch, Slice.of(scratch, 0), BConst.OpFinish))
+  end Session
+
+  /** The [[Session]]'s update, from [[EncoderSeams]]. */
+  object Session:
+    export EncoderSeams.*
 
   /** A brotli encoder, released (freeing the native state) when the resource closes. */
   def session(params: BrotliParams): EffResource[Nothing, Session] =
@@ -63,14 +79,14 @@ object Encoder:
       Stream
         .resource(session(params).absolve)
         .flatMap: session =>
-          input.chunks.evalMap(chunk => session.update(Native.chunkSlice(chunk))).flatMap(Stream.chunk) ++
+          input.chunks.evalMap(chunk => session.updateView(chunk.toSlice)).flatMap(Stream.chunk) ++
             Stream.eval(session.finish).flatMap(Stream.chunk)
 
   private def acquire(params: BrotliParams): Eff[Nothing, Session] =
 
     IO(Native.createEncoder(params)).flatMap: state =>
       if Native.isNull(state) then IO.raiseError(CompressError.Unexpected(new IllegalStateException("brotli encoder allocation failed")))
-      else IO(new Session(state, Native.scratch()))
+      else IO(new Session(state, Native.scratch(), Placement.brotli(params.quality, params.lgWin)))
 
   private def release(session: Session): Eff[Nothing, Unit] =
     IO {
@@ -82,7 +98,8 @@ end Encoder
 /** Streaming brotli decompression, enforcing the parameters' [[emile.compress.Budget Budget]] on
   * the output. The Level-1 [[Decoder.decompress]] pipe decompresses a whole stream; the Level-2
   * [[Decoder.session]] exposes the incremental context. Decompression fails with a
-  * [[CompressError]] on a corrupt stream, a premature end, or a budget breach.
+  * [[CompressError]] on a corrupt stream, a premature end, or a budget breach. Every decompressing
+  * call runs on emile's offload lane: what it costs is what the sender of the bytes chose.
   */
 object Decoder:
 
@@ -96,20 +113,26 @@ object Decoder:
     private[brotli] var total: Long = 0L // scalafix:ok DisableSyntax.var
     private[brotli] var finished: Boolean = false // scalafix:ok DisableSyntax.var
 
-    /** Decompress `input`, enforcing the [[emile.compress.Budget Budget]] on the cumulative output. */
-    def update(input: Slice): Eff[CompressError, Chunk[Byte]] =
-      Eff.delay(
-        Native.decode(state, scratch, input, budget, total) match
-          case Right(step) =>
-            total = step.total
-            finished = step.finished
-            Right(step.output)
-          case Left(error) => Left(error)
+    // Decompresses the bytes `input` views, for the seam.
+    private[brotli] def updateView(input: Slice[Read]): Eff[CompressError, Chunk[Byte]] =
+      Decoding.run(
+        Eff.delay(
+          Native.decode(state, scratch, input, budget, total) match
+            case Right(step) =>
+              total = step.total
+              finished = step.finished
+              Right(step.output)
+            case Left(error) => Left(error)
+        )
       )
 
     private[brotli] def finishCheck: Eff[CompressError, Unit] =
       Eff.delay(if finished then Right(()) else Left(CompressError.Truncated))
   end Session
+
+  /** The [[Session]]'s update, from [[DecoderSeams]]. */
+  object Session:
+    export DecoderSeams.*
 
   /** A brotli decoder, released (freeing the native state) when the resource closes. */
   def session(params: BrotliDecodeParams): EffResource[Nothing, Session] =
@@ -123,7 +146,7 @@ object Decoder:
       Stream
         .resource(session(params).absolve)
         .flatMap: session =>
-          input.chunks.evalMap(chunk => session.update(Native.chunkSlice(chunk))).flatMap(Stream.chunk) ++
+          input.chunks.evalMap(chunk => session.updateView(chunk.toSlice)).flatMap(Stream.chunk) ++
             Stream.exec(session.finishCheck)
 
   private def acquire(params: BrotliDecodeParams): Eff[Nothing, Session] =

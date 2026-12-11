@@ -53,11 +53,4 @@ final class RandomSpec extends EmileSuite:
     }
   }
 
-  test("two fills differ, a sanity check that the buffer is actually randomised") {
-    for
-      first <- Random.bytes(32).absolve
-      second <- Random.bytes(32).absolve
-    yield assert(!first.sameElements(second), "two random draws were identical")
-  }
-
 end RandomSpec

@@ -27,20 +27,3 @@ private[emile] object LibUVLayout:
   // `uv_timespec_t` - `long`-based seconds and nanoseconds. `CLong` is pointer-wide on Scala Native, which is
   // the Unix width; Win64's `long` is 32-bit.
   type Timespec = CStruct2[CLong, CLong]
-
-  // `uv_process_options_t`, field-for-field (64 bytes, every field naturally aligned on x86_64 LP64):
-  // exit_cb, file, args, env, cwd, flags, stdio_count, stdio, uid, gid. The trailing `uid`/`gid` are
-  // `uid_t`/`gid_t` here and `unsigned char` on Windows.
-  type ProcessOptions = CStruct10[
-    LibUV.ExitCB,
-    CString,
-    Ptr[CString],
-    Ptr[CString],
-    CString,
-    CUnsignedInt,
-    CInt,
-    Ptr[LibUV.StdioContainer],
-    CUnsignedInt,
-    CUnsignedInt
-  ]
-end LibUVLayout

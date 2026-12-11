@@ -17,6 +17,7 @@ package emile
 
 import boilerplate.ValueCodec
 import boilerplate.testkit.ValueCodecLaws
+import boilerplate.testkit.fixtures.*
 
 import munit.ScalaCheckSuite
 import org.scalacheck.Arbitrary

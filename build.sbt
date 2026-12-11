@@ -180,6 +180,29 @@ val `emile-contract` =
       Test / unmanagedResourceDirectories := Nil
     )
 
+// The capture-checking refusals of emile's lending seams, each consumer snippet compiled as its own
+// unit by the Scala 3 compiler against emile's own classes, and the source rule that keeps an exported
+// seam's captures. Tests only, on the JVM, never published.
+val `emile-seams` =
+  project
+    .in(file("modules/emile-seams"))
+    .settings(description := "Compile-time checks of emile's lending seams under capture checking (tests only).")
+    .settings(commonSettings)
+    .settings(publish / skip := true)
+    .settings(libraryDependencies += "org.scala-lang" %% "scala3-compiler" % scalaVersion.value % Test)
+    .settings(libraryDependencies += Dependencies.`munit` % Test)
+    .settings(Test / resourceGenerators += Def.task {
+      val converter = fileConverter.value
+      val classpath = ((emile / Compile / fullClasspath).value ++ (`emile-compress-zlib` / Compile / fullClasspath).value)
+        .map(entry => converter.toPath(entry.data).toAbsolutePath.toString)
+        .distinct
+      val out = (Test / resourceManaged).value / "emile-seams.classpath"
+      IO.write(out, classpath.mkString(java.io.File.pathSeparator))
+      val root = (Test / resourceManaged).value / "emile-seams.root"
+      IO.write(root, (LocalRootProject / baseDirectory).value.getAbsolutePath)
+      Seq(out, root)
+    }.taskValue)
+
 val `emile-root` =
   project
     .in(file("."))
@@ -191,7 +214,8 @@ val `emile-root` =
       `emile-compress-zlib`,
       `emile-compress-brotli`,
       `emile-compress-zstd`,
-      `emile-compress-tests`
+      `emile-compress-tests`,
+      `emile-seams`
     )
 
 def commonSettings: Seq[Setting[?]] = Seq(

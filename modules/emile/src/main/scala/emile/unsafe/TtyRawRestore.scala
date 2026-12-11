@@ -29,7 +29,6 @@ import scala.scalanative.unsigned.*
 // run the async-signal-safe `uv_tty_reset_mode` then chain to the prior disposition and re-raise), and a
 // non-signal hard exit (a shutdown hook runs `uv_tty_reset_mode` when the guard is held). Neither touches a
 // signal a caller owns through `Signal`; orderly exit is the Resource release's job.
-@scala.annotation.internal.sharable
 private[emile] object TtyRawRestore:
 
   // The process-wide single-raw guard: the crash-restore contract is only honest with one raw tty. Its

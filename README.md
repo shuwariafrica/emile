@@ -106,17 +106,22 @@ A connected socket offers five read methods across two axes - one-shot vs persis
 |---|---|---|---|
 | `read(maxBytes)` | one-shot   | owned `Chunk`          | request/response framing |
 | `readN`          | one-shot   | owned `Chunk`          | fixed-size header reads |
-| `read(f)`        | one-shot   | borrowed `Slice`       | a single zero-copy read |
+| `read(f)`        | one-shot   | lent `Slice[Read]`     | a single zero-copy read |
 | `reads`          | persistent | owned `Chunk` (stream) | TLS handshakes, websockets, line protocols |
-| `consume`        | persistent | borrowed `Slice`       | feeding a synchronous native parser or codec |
+| `consume`        | persistent | lent `Slice[Read]`     | feeding a synchronous native parser or codec |
+
+A lent view reads the socket's own buffer and is valid only while `f` (and the effect it returns) runs; copy out
+with `toArray` to keep the bytes. A program that imports `scala.language.experimental.captureChecking` has the
+compiler refuse a lent view kept past its lend; without the import nothing is checked.
 
 The read modes share one per-socket buffer, so a socket has a single reader: starting a read while another is in
 flight fails fast with `EmileError.IO.ConflictingOperation`. Reading and writing concurrently is fine - they are
 independent directions.
 
 Writes mirror the reads: `write(chunk: Chunk[Byte])` and `write(chunks: Seq[Chunk[Byte]])` (one ordered gathering
-write), `write(slice: Slice)` and `write(slices: Seq[Slice])` for a zero-copy write over borrowed regions,
-`writes: Pipe[..., Byte, Nothing]`, `tryWrite(slice: Slice)` for a synchronous best-effort write, and
+write), `write(view: Slice[Read])` for a zero-copy write (a lent view from `read` can be forwarded) and
+`write(views: Seq[Slice[Read]])` for one gathering write over owned views, `writes: Pipe[..., Byte, Nothing]`,
+`tryWrite(view: Slice[Read])` for a synchronous best-effort write, and
 `sendFile(file: OpenFile, offset, length)` for a kernel-to-socket transfer (see [OpenFile](#openfile)). Half-closes
 are `endOfInput` (send-only) and `endOfOutput` (`uv_shutdown`-backed receive-only); `closeReset` (TCP only) aborts the
 connection with a RST rather than a graceful FIN, discarding any queued output. Concurrent writes from different fibres
@@ -309,8 +314,8 @@ expose.
 `UDP.bind(address)` (or `bind(address, options)`) yields an `EffResource[EmileError.Bind, UDPSocket]`.
 `UDPOptions(reusePort, ipv6Only, batchedReceive)` has `default` and `highThroughput` presets. Receive
 via the `receive` stream of `Datagram(peer, payload)` (consumer lag pauses libuv and the kernel drops -
-UDP has no flow control) or the zero-copy `consume` (borrowed `Slice` per datagram on the loop thread;
-an empty datagram delivers an empty payload with its peer). Send with `send(payload, to)` (or the
+UDP has no flow control) or the zero-copy `consume` (a lent `Slice[Read]` per datagram, with its peer, on the loop
+thread; an empty datagram delivers an empty payload). Send with `send(payload, to)` (or the
 address-free form on a connected socket); `trySend` is best-effort (`false` on EAGAIN, including a
 pending async send); the batched `trySend(datagrams)` sends one `sendmmsg` batch, returning the count
 accepted. `connect`/`disconnect`, `peerAddress`, `localAddress`, and the `join`/`leave`/`joinSource` +
@@ -318,9 +323,9 @@ accepted. `connect`/`disconnect`, `peerAddress`, `localAddress`, and the `join`/
 
 `UDP.channel(address, config)` yields a `UDPChannel` - a Linux raw-fd datagram channel integrated via
 poll readiness. `ChannelConfig(reusePort, pktinfo, gro, pmtud)` has `default` and `quic` presets; ECN
-reception is always on. `consume` delivers borrowed `Inbound(payload, peer, ecn, local)` per datagram
-(GRO-coalesced buffers are split back into per-segment datagrams, zero-copy); `receive` is the copy-out
-stream. `capabilities` reports runtime-probed GSO/GRO support and the measured segment cap. Send with
+reception is always on. `consume` lends each datagram's payload as a `Slice[Read]` beside its `Envelope(peer, ecn,
+local)` (GRO-coalesced buffers are split back into per-segment datagrams, zero-copy); `receive` is the copy-out
+stream of `Inbound(payload, envelope)`. `capabilities` reports runtime-probed GSO/GRO support and the measured segment cap. Send with
 `sendBatch(batch)` (count accepted; re-drive the remainder) or `sendAll`; `Outbound(payload, to, ecn,
 source, gsoSegment)` marks ECN per packet, selects a source address, and segments via GSO. An oversized
 send under `PmtudMode.Do` fails with `EmileError.IO.MessageTooLarge`; `setPmtud` switches the DF/PMTU
@@ -372,7 +377,7 @@ nothing native and has nothing to release, so it is a value rather than a resour
 surfaces on the `signal.fires` stream; a capacity-one circular buffer coalesces, so rapid fires collapse to a single
 pending wake-up - an edge-triggered signal, not a counter. `fires` runs until its own consumer stops and is drained by
 a single subscriber; a second concurrent consumer fails fast with `EmileError.IO.ConflictingOperation`. A thread the
-Scala Native runtime did not create must not touch it - [`Inbox`](#embedding-emile-in-a-host-application) is that
+Scala Native runtime did not create must not touch it - [`CInbox`](#embedding-emile-in-a-host-application) is that
 crossing.
 
 ### DNS
@@ -380,10 +385,19 @@ crossing.
 ```scala
 import com.comcast.ip4s.*
 
+DNS.resolve("example.com", port"443"):     Eff[EmileError.DNS, NonEmptyList[SocketAddress[IpAddress]]]
+DNS.resolve("_gateway"):                   Eff[EmileError.DNS, NonEmptyList[IpAddress]]
 DNS.resolve(host"example.com", port"443"): Eff[EmileError.DNS, NonEmptyList[SocketAddress[IpAddress]]]
-DNS.resolve(host"example.com"):             Eff[EmileError.DNS, NonEmptyList[IpAddress]]
-DNS.reverse(ip"127.0.0.1"):                  Eff[EmileError.DNS, Hostname]
+DNS.reverse(ip"127.0.0.1"):                Eff[EmileError.DNS, String]
 ```
+
+A host given as text, as a program reads it from configuration, is an IP literal, which resolves to itself with no
+query, or a name of ASCII labels, `_` among them. Anything else is refused before resolution as
+`EmileError.DNS.InvalidName`, whose detail says what to pass instead: text outside ASCII (a name's A-labels, its
+`xn--` form, resolve as the name), an IPv4 part with a leading zero (C's readers take it as octal), a zone that names
+no interface, text longer than a name. The `Host` overloads take the same rule for a hostname's or an IDN's text; ip4s
+reads some text differently from C (`0177.0.0.1` as 177.0.0.1), so a program holding text uses the text overloads.
+`reverse` gives the resolver's own answer, whatever grammar it follows.
 
 emile deliberately does not publish a `given com.comcast.ip4s.Dns[IO]`: ip4s seals that abstraction. Code reaching for
 `host.resolve[IO]` uses ip4s's own platform-resolver instance; emile's libuv resolver is reached through these calls,
@@ -392,9 +406,9 @@ which also carry the typed `EmileError.DNS` channel.
 ### FDPoll
 
 ```scala
-FDPoll.watch(fd, Set(FDEvent.Readable, FDEvent.Disconnect)).use: poll =>
-  poll.await                 // Eff[EmileError.IO, Set[FDEvent]] - the next readiness, once
-  poll.awaits.compile.drain  // EffStream[EmileError.IO, Set[FDEvent]] - readiness, re-armed per element
+FDPoll.watch(fd, EnumSet(FDEvent.Readable, FDEvent.Disconnect)).use: poll =>
+  poll.await                 // Eff[EmileError.IO, EnumSet[FDEvent]] - the next readiness, once
+  poll.awaits.compile.drain  // EffStream[EmileError.IO, EnumSet[FDEvent]] - readiness, re-armed per element
 ```
 
 Backed by `uv_poll_t` - readiness on a file descriptor emile did not open. Admission says who owns it: `watch` BORROWS
@@ -431,7 +445,7 @@ second concurrent consumer fails fast with `EmileError.IO.ConflictingOperation`)
 | `events`  | `FSEvent` | every change, in order - the lossless detail view |
 | `changes` | `Unit`    | one coalesced pulse per burst - the re-scan trigger for high churn |
 
-Each `FSEvent` carries the `Set[FSChange]` observed - `Renamed` (an entry created, deleted, moved, or renamed) and/or
+Each `FSEvent` carries the `EnumSet[FSChange]` observed - `Renamed` (an entry created, deleted, moved, or renamed) and/or
 `Changed` (an entry's contents or attributes) - and, when the platform supplies one, the affected entry's `filename`.
 A libuv watch error ends either stream on its typed `EmileError.IO` channel.
 
@@ -453,7 +467,8 @@ the consumer's concern. `FS.poll` is coarser still: it reports only the watched 
 name), so polling a directory misses changes within its files.
 
 Beyond watching, `FS` carries the path-scoped filesystem operations, each typed `EmileError.IO` and run on libuv's
-threadpool:
+threadpool. A path holding U+0000 or an unpaired surrogate is refused as `EmileError.IO.InvalidArgument` before it
+reaches C, which would read a different path:
 
 ```scala
 FS.stat(path)      // Eff[..., FileStatus]      - full stat; lstat does not follow a final symlink
@@ -584,27 +599,38 @@ Process.spawn(config).use: p =>
 three phantom parameters track each standard stream's state, so a direction-typed accessor resolves only on a piped
 stream: `p.stdin` (a write surface) on `Process[Piped, _, _]`, `p.stdout` / `p.stderr` (read surfaces) on a piped
 output. Reading a stream configured to inherit or ignore is a **compile error**. The child streams ride the same
-byte-stream engine as a [socket](#tcp) - `p.stdin` offers `write(slice)`, `writes`, and `close` (end-of-input);
+byte-stream engine as a [socket](#tcp) - `p.stdin` offers `write(view)`, `writes`, and `close` (end-of-input);
 `p.stdout` / `p.stderr` offer `reads`, `read(f)`, `consume`. Presets transition the phantoms, and the remaining
 builders fill in the rest:
 
 | Builder | Effect |
 |---|---|
 | `inheritStdin` / `ignoreStdin` (and the `Stdout` / `Stderr` forms) | share the parent's descriptor / redirect to `/dev/null` |
-| `env(Env.Replace(vars))` / `env(Env.Extend(overrides))` | replace the environment / merge overrides onto the parent's (libuv has no merge, so `Extend` merges emile-side) |
+| `env(Env.Replace(vars))` / `env(Env.Extend(overrides))` | replace the environment / merge overrides onto the parent's as it stands at the spawn |
 | `cwd(path)` | run in `path` rather than the parent's directory |
 | `credentials(owner, group)` | `setuid` / `setgid` the child to a `Uid` / `Gid` (needs the privilege to switch) |
+| `group(ProcessGroup.Own)` | lead a process group of its own, so release and `kill` reach what the child started; the default, `Parent`, joins this process's group as a shell's foreground command does, and may use its terminal |
+| `parentDeath(policy)` | what the child receives when this process dies, however it dies: by default `ParentDeath.Signal(SIGKILL)`, or `Survive` |
 | `onExit(policy)` | the resource-release policy (below) |
 | `extraFds(fds)` | descriptors beyond stdio (below) |
 
-`p.status` awaits the child's `ExitStatus` - `Exited(code)` or `Signaled(signal)`, the two mutually exclusive; `p.tryStatus`
-polls it without blocking. Stream end and process exit have **no guaranteed order**, so await each independently rather
+`p.status` awaits the child's `ExitStatus` - `Exited(code)`, `Signaled(signal)`, `Discarded` or `Released`;
+`p.tryStatus` polls it without blocking. The child is reaped as its status is read, at its exit, and its status is
+read through its pidfd, so it is reported whatever this process does with `SIGCHLD`. `Discarded` is a child whose
+status this process's own disposition (`SIGCHLD` ignored, `SA_NOCLDWAIT`) or another wait took first, on a kernel
+before 6.15, which keeps no record of it. `Released` is a child the `Process` was released before its exit was
+recorded (it outlived `Term`'s grace): emile reaps it when it ends, and its status reaches no one. Stream end and process exit have **no guaranteed order**, so await each independently rather
 than treating one as implying the other. `p.pid` is a `Pid`. Spawn failure is synchronous and typed `EmileError.Spawn` -
-`NotFound` for an unresolvable executable, `PermissionDenied` for a non-executable one.
+`NotFound` for an unresolvable executable, `PermissionDenied` for a non-executable one, and `System(ENOEXEC)` for a
+file the kernel cannot execute, which is not run through `/bin/sh`. A file, argument, environment entry or working
+directory holding U+0000 or an unpaired surrogate is refused as `InvalidArgument`. Every child is created with its
+`LISTEN_*` activation variables removed from what it inherits (see [Service manager integration](#service-manager-integration)).
 
 Bringing a child down splits by what is real on every platform. `p.kill` is unconditional, immediate termination - a
-child cannot decline it - and is `SIGKILL` here. `p.signal(signum)` sends any signal, which only a platform with real
-signals can offer. Either against a child already exited and reaped is `EmileError.IO.AlreadyClosed`.
+child cannot decline it - and is `SIGKILL` here; under `ProcessGroup.Own` it reaches the child's whole group.
+`p.signal(signum)` sends any signal to the child and `p.signalGroup(signum)` to its group, which only a platform with
+real signals can offer. Each names the child by its pidfd, so none can reach a process that has since taken its pid;
+against a child already reaped each is `EmileError.IO.AlreadyClosed`.
 
 On release the config's `OnExit` policy brings the child down, then it is reaped and its handle closed:
 
@@ -612,8 +638,8 @@ On release the config's `OnExit` policy brings the child down, then it is reaped
 |---|---|
 | `Await` | wait for the child to exit on its own - blocks until it does |
 | `Kill` | `SIGKILL`, then reap |
-| `Term(grace)` | `SIGTERM`, reap within `grace`; a child outliving the grace keeps running |
-| `TermThenKill(grace)` | `SIGTERM`, reap within `grace`, else `SIGKILL` - the default |
+| `Term(grace)` | `SIGTERM`, reap within `grace`; a child outliving the grace keeps running, and is reaped when it exits |
+| `TermThenKill(grace)` | `SIGTERM`, reap within `grace`, else `SIGKILL` - the default; under `ProcessGroup.Own` the grace awaits the whole group |
 
 `extraFds(fds)` wires descriptors beyond stdio, the nth entry (0-based) becoming the child's descriptor `3 + n`:
 
@@ -621,16 +647,30 @@ On release the config's `OnExit` policy brings the child down, then it is reaped
   parent end is `p.extraInput(fd)` (a stream the child reads) or `p.extraOutput(fd)` (one it writes), a duplex
   exposing both.
 - `ExtraFd.InheritFd(fd)` - an existing descriptor duplicated into the child. **It MUST be created close-on-exec.**
-  libuv clears close-on-exec only on the descriptors it explicitly wires, so a non-`O_CLOEXEC` pipe leaks its other end
+  emile clears close-on-exec only on the descriptors it places, so a non-`O_CLOEXEC` pipe leaks its other end
   into the child, which then never sees end-of-file - an observed deadlock. Create the pipe with `O_CLOEXEC` and close
   the parent's own ends yourself.
 
 `Process.spawnDetached(config)` runs the child in its own session, unreferenced from the loop so the runtime need not
 stay alive for it, and returns a `Detached` (its `pid`, `kill`, and `signal`) rather than a resource. Its standard
-streams must be inherited or ignored - a detached child has no owner for a pipe - so a piped stream is rejected with
-`EmileError.Spawn.InvalidArgument`. A detached child the runtime outlives is reaped when it exits; one that outlives the
-runtime becomes a zombie until the parent process exits. Both `kill` and `signal` act by pid rather than through a
-handle, so a pid the kernel has recycled could in principle be signalled instead - inherent to detached signalling.
+streams must be inherited or ignored - a detached child has no owner for a pipe - and it takes neither a `group` nor a
+`parentDeath`, since it is meant to outlive this process; each is rejected with `EmileError.Spawn.InvalidArgument`.
+A detached child is reaped when it exits, for as long as this process lives, whether or not a runtime still runs.
+`kill` and `signal` name it by its pidfd, so they answer `EmileError.IO.AlreadyClosed` once it has been reaped and
+never reach a process that has since taken its pid.
+
+Under `ProcessGroup.Own` the release, `kill` and `signalGroup` reach every process in the child's group, those left
+once the child has ended among them. From Linux 6.9 the group is reached through the child's pidfd. Before 6.9 the
+group holds a zombie child of this process named `emile-group` until the release, which keeps its number from naming
+another group (`ps` shows `[emile-group] <defunct>`), and once the child has ended the group's members are counted
+from the cgroup hierarchy or `/proc` before each signal; where this process can read neither whole, a `TermThenKill`
+release lasts its whole grace even when the group ended sooner. Under QEMU user mode such a spawn is refused there.
+
+A program that is a pid namespace's first process, or a supervisor that adopts what its workers leave, holds
+`Process.reapOrphans` for its life (`Process.reapOrphans.surround(program)`): every child this process did not create
+through emile is reaped once it exits, and none emile created ever is, so their statuses stay emile's. This process is a
+subreaper meanwhile, and emile holds its `SIGCHLD` disposition, so the program's own `SIGCHLD` handler does not run
+until the release.
 
 `Process.disableStdioInheritance` sets close-on-exec on every descriptor the process has already inherited, so they do
 not leak into later children. It is best-effort and process-global; call it once at startup, before any emile descriptor
@@ -642,7 +682,7 @@ exists, and rely on creating handed-off descriptors close-on-exec as the load-be
 import boilerplate.Slice
 
 Random.bytes(32)            // Eff[EmileError.IO, Array[Byte]] - a fresh array of system-CSPRNG bytes
-Random.fill(Slice.of(buf))  // Eff[EmileError.IO, Unit]        - fill a caller buffer in place
+Random.fill(Slice.of(buf))  // Eff[EmileError.IO, Unit]        - fill a caller buffer in place, through a writable view
 ```
 
 `Random` draws cryptographically strong bytes from the system CSPRNG (`uv_random`, backed by `getrandom`), on libuv's
@@ -657,7 +697,9 @@ Net.interfaces  // Eff[EmileError.IO, List[InterfaceAddress]]
 ```
 
 `Net.interfaces` enumerates the host's active network interfaces - one `InterfaceAddress` per bound address, carrying the
-ip4s `address` and `netmask`, the hardware address (absent for a loopback), and whether the interface is internal.
+ip4s `address` and `netmask`, whether the interface is internal, and its `link`: `LinkAddress.MAC` where the link
+addresses by a six-octet EUI-48, otherwise `LinkAddress.Other(kind, octets)` with the octets the link reports (a
+loopback's, a tunnel's), and `None` for a link that reports no address.
 
 ### Service manager integration
 
@@ -687,20 +729,29 @@ Every assignment that carries free text is constructed through an `of` that refu
 value would inject a further protocol line; the same invariant is enforced again when the datagram is assembled.
 
 A socket-activated service is handed its listening descriptors rather than binding them. `Systemd.listenFds` CLAIMS
-them - reporting them with the names their socket units gave them, marking each close-on-exec so a child does not
-inherit the listeners, and removing the three `LISTEN_*` variables so a child does not believe itself activated. It is
-therefore an effect, and a second call answers `Nil`; call it before spawning any child.
+them, once per process - reporting each with the name its socket unit gave it and what it is (its `DescriptorKind`),
+and marking each close-on-exec so a child does not inherit the listeners. It is therefore an effect, and every later call answers `Nil`. The environment
+is left as it is, so the host's own reader of `LISTEN_*` still sees it; emile removes the three variables from what
+every child it creates inherits, so a child does not believe itself activated.
 `Systemd.activated` stays true either way, so a layer that finds `Nil` can tell "another layer claimed them already"
 from "never activated at all". `TCP.adopt` / `IPC.adopt` turn a claimed descriptor into a server:
 
 ```scala
 Systemd.listenFds.flatMap:
-  case activated :: _ => TCP.adopt(activated.fd, TCPOptions.server).use(serve)
-  case Nil            => TCP.bind(addr, TCPOptions.server).use(serve)
+  case activated :: _ =>
+    activated.kind match
+      case DescriptorKind.Socket(SocketFamily.Unix, SocketType.Stream, true) => IPC.adopt(activated.fd, IPCOptions.default).use(serveLocal)
+      case DescriptorKind.Socket(_, SocketType.Stream, true)                  => TCP.adopt(activated.fd, TCPOptions.server).use(serve)
+      case other                                                              => Eff.fail(Misconfigured(other)) // the service's own error
+  case Nil => TCP.bind(addr, TCPOptions.server).use(serve)
 ```
 
-The descriptor's ownership passes to the handle and it closes with the server; the caller must not close it. The same
-mechanism adopts a descriptor inherited by any other means - inetd-style activation needs no environment parse at all.
+The descriptor's ownership passes to the handle and it closes with the server; the caller must not close it. Each
+adopt takes only its own kind - `TCP.adopt` a listening TCP or MPTCP stream socket over IPv4 or IPv6, `IPC.adopt` a
+listening Unix stream socket - and refuses any other with `EmileError.Bind.InvalidDescriptor(found)`, leaving it as it
+was; an MPTCP listener whose kernel does not take an option `TCPOptions` sets on each connection is refused with
+`EmileError.Bind.InvalidOption`. `DescriptorKind.read(fd)` reads any other inherited descriptor, so the same mechanism
+adopts one inherited by other means - inetd-style activation needs no environment parse at all.
 
 ## Timeouts, retries, and limits
 
@@ -901,14 +952,14 @@ Three rules bound it, and breaking any of them is a native fault rather than an 
 initialised the Scala Native runtime; shut it down from a thread the runtime created or registered; and never enter
 Scala from a thread the runtime did not create.
 
-That last rule is why a host thread cannot simply call in. `Inbox` is the crossing that respects it: the post side is C
+That last rule is why a host thread cannot simply call in. `CInbox` is the crossing that respects it: the post side is C
 that emile ships, so a host thread executes no Scala at all, and the first Scala on the path runs on the loop thread
 after libuv has woken it.
 
 ```scala
-Inbox.resource(capacityBytes = 64 * 1024, maxMessage = 4096).use: inbox =>
+CInbox.resource(capacityBytes = 64 * 1024, maxMessage = 4096).use: inbox =>
   // Hand inbox.unsafeHandle to the host; it posts through the C entry below.
-  inbox.consume(slice => Right(dispatch(slice)))   // drains on the loop thread, one borrowed slice per message
+  inbox.consume(view => Right(dispatch(view)))   // drains on the loop thread, one lent view per message
 ```
 
 From C, including the header emile ships beside its implementation:
@@ -925,7 +976,7 @@ retrying once the loop has drained, `EMILE_INBOX_OVERSIZE` (2) never fits, and `
 posting. `capacityBytes` is a byte budget, not a message count, and a `maxMessage` that would not fit within half of it
 is refused at construction - the ring pads on wrap, so a larger message could be refused even on an empty ring.
 
-`consume` hands each message to its callback as a borrowed `Slice` in post order, running inline on the owning worker,
+`consume` lends each message to its callback as a `Slice[Read]` in post order, running inline on the owning worker,
 so the callback must neither block nor retain its slice past returning. A zero-length message is a message like any
 other. A `Left(e)` is terminal, and the refused message STAYS in the inbox for the next `consume`; a consumer that
 judges a message unprocessable reports it and answers `Right(())`, which is what skips it; a callback returning
@@ -983,7 +1034,7 @@ val restored: EffStream[CompressError, Byte] =
 Brotli and zstd expose the same shape as `Encoder.compress` / `Decoder.decompress` in their own packages.
 
 **Level 2 - sessions** are `Resource`-managed incremental contexts over the C state objects, for bespoke framing.
-Every session takes a `Slice` into `update` and returns the output as a `Chunk`; beyond that each offers what its
+Every session takes a `Slice[Read]` into `update` and returns the output as a `Chunk`; beyond that each offers what its
 codec really supports, so read the session you are using rather than assuming the set. `Deflate` and zstd's `Encoder`
 carry the full `flush` / `finish` / `reset`; brotli's `Encoder` has no window reset; a decoding session has no `flush`
 (there is nothing to push out) and resets only where the codec allows it. The full set is what RFC 7692 WebSocket
@@ -1023,10 +1074,14 @@ large-window acceptance is opt-in on `BrotliDecodeParams`.
 
 ### Offloading
 
-A codec session holds mutable native state; drive one from a single fibre. Per-chunk compression is tens of
-microseconds, so the pipes never offload internally - that would tax the common case. When a payload is large enough to
-be worth a hand-off, compose `.offload` around the compressing effect yourself, per the boundary in
-[Offloading CPU-bound work](#offloading-cpu-bound-work).
+A codec session holds mutable native state; drive one from a single fibre. emile places each call itself: a
+compressing call stays on its loop worker only when the codec's measured cost for the work it may do - the input it
+brings, or the whole block it completes - is within 100 microseconds, scaled by how the session's own calls have run;
+a session's first call and every decompressing call run on the offload lane (see
+[Offloading CPU-bound work](#offloading-cpu-bound-work)), since a decoder's cost per byte is the peer's choice. The
+codec, the level and the chunking you choose decide where a compressing call runs; there is no override. The lane is
+emile's, so codec pipes and sessions run on an emile runtime; on another runtime a call fails with
+`EmileError.Runtime.MissingLibUVPollingSystem`.
 
 ### Provisioning a codec's vendored C
 
@@ -1038,12 +1093,22 @@ install:
 ```scala
 import snx.sbt.SNXImports.*
 
+// The instruction-set level each archive is built for; no codec then selects code at run time.
+def level(arch: Arch): String = arch match
+  case Arch.X86_64  => "x86-64-v2"
+  case Arch.Aarch64 => "armv8-a"
+
 SNX.libraries += NativeLibrary.inherited(
   "z-ng",
   Vendored
     .git("https://github.com/zlib-ng/zlib-ng.git", "2.3.3")
     .cmake()
-    .configure { case _ => Seq("-DZLIB_COMPAT=OFF", "-DZLIB_ENABLE_TESTS=OFF", "-DZLIBNG_ENABLE_TESTS=OFF", "-DWITH_GTEST=OFF") }
+    .configure { case Linux(arch, _) =>
+      Seq(
+        "-DZLIB_COMPAT=OFF", "-DZLIB_ENABLE_TESTS=OFF", "-DZLIBNG_ENABLE_TESTS=OFF", "-DWITH_GTEST=OFF",
+        "-DWITH_RUNTIME_CPU_DETECTION=OFF", s"-DCMAKE_C_FLAGS=-march=${level(arch)}"
+      )
+    }
 )
 
 SNX.libraries += NativeLibrary.inherited(
@@ -1051,7 +1116,9 @@ SNX.libraries += NativeLibrary.inherited(
   Vendored
     .git("https://github.com/google/brotli.git", "v1.2.1")
     .cmake("brotlienc", "brotlidec", "brotlicommon")
-    .configure { case _ => Seq("-DBROTLI_DISABLE_TESTS=ON", "-DBROTLI_BUILD_TOOLS=OFF") }
+    .configure { case Linux(arch, _) =>
+      Seq("-DBROTLI_DISABLE_TESTS=ON", "-DBROTLI_BUILD_TOOLS=OFF", s"-DCMAKE_C_FLAGS=-march=${level(arch)}")
+    }
 )
 
 SNX.libraries += NativeLibrary.inherited(
@@ -1060,13 +1127,18 @@ SNX.libraries += NativeLibrary.inherited(
     .git("https://github.com/facebook/zstd.git", "v1.5.7")
     .cmake("libzstd_static")
     .directory("build/cmake")
-    .configure { case _ =>
-      Seq("-DZSTD_BUILD_SHARED=OFF", "-DZSTD_BUILD_PROGRAMS=OFF", "-DZSTD_BUILD_TESTS=OFF", "-DZSTD_MULTITHREAD_SUPPORT=OFF")
+    .configure { case Linux(arch, _) =>
+      Seq(
+        "-DZSTD_BUILD_SHARED=OFF", "-DZSTD_BUILD_PROGRAMS=OFF", "-DZSTD_BUILD_TESTS=OFF", "-DZSTD_MULTITHREAD_SUPPORT=OFF",
+        s"-DCMAKE_C_FLAGS=-march=${level(arch)} -DDYNAMIC_BMI2=0", s"-DCMAKE_ASM_FLAGS=-march=${level(arch)} -DDYNAMIC_BMI2=0"
+      )
     }
 )
 ```
 
 Each line is needed only for a codec module your build depends on: `inherited` refuses a name no dependency requires.
+emile-compress is verified at these levels, the documented minimum of each architecture, and its offload placement is
+measured there; a build for a machine known to be newer states its level in the same flags (`-march=x86-64-v3`).
 
 Vendoring the C means the codec's own licence (Zlib, MIT, or BSD-3-Clause) applies to your binary alongside emile's
 Apache-2.0. With the **official sbt-scala-native plugin**, build the archive yourself and add it to `nativeConfig`.
@@ -1125,20 +1197,21 @@ For building emile itself from source, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ### libuv version
 
-emile needs **libuv >= 1.51**, and its DEVELOPMENT package at build time even for a dynamic link: emile ships a small
-amount of C - the error-code accessors, the signal-number shim, and the Inbox ring - which the Scala Native toolchain
-compiles at YOUR link, and that C includes `<uv.h>`. Install `libuv1-dev` (Debian, Ubuntu), `libuv-devel` (Fedora,
-RHEL), or `libuv-dev` (Alpine). Where the headers sit outside the compiler's default search path, add the directory to
+emile needs **libuv >= 1.51**, and its DEVELOPMENT package at build time even for a dynamic link: emile ships C, which
+the Scala Native toolchain compiles at YOUR link, and that C includes `<uv.h>`. A build against an older `<uv.h>`
+stops with the reason; a program run against an older shared libuv than it was built for refuses to start its
+runtime, naming the version it found. Install `libuv1-dev` (Debian, Ubuntu), `libuv-devel` (Fedora, RHEL), or
+`libuv-dev` (Alpine). Where the headers sit outside the compiler's default search path, add the directory to
 `SNX.includeDirs`.
 
 RHEL 10, Ubuntu 26.04, and Alpine 3.23 ship a new-enough libuv, as do Fedora and Alpine edge.
 
 ## Caveats
 
-### musl on aarch64 is not yet verified
+### musl on aarch64 is tested in CI only
 
-emile's tests pass on musl x86_64, dynamically and fully statically (`-static`) linked. They have not yet passed on musl
-aarch64; treat that target as unverified.
+CI runs emile's tests on musl aarch64, dynamically and fully statically (`-static`) linked, as it does on musl x86_64.
+The local gates a release passes run on x86_64 only.
 
 ### `connect(host, port)` is serial
 
@@ -1153,7 +1226,7 @@ not Happy Eyeballs / parallel racing. For a different strategy, resolve with `DN
 | Scala        | **3.9.x**                            |
 | Scala Native | **0.5.13+**                          |
 | libuv        | **>= 1.51**, headers at build time   |
-| Platform     | Linux (glibc or musl)                |
+| Platform     | Linux 5.4 or later (glibc or musl)   |
 
 ### What is Linux-resident today
 
@@ -1168,7 +1241,9 @@ The members that live on this platform rather than in the shared core are: the b
 `IPCServer.chmod` and `IPCServer.reclaimed`; `PeerIdentity`, `Uid`, `Gid`, `Permissions`, and `RWX`; the POSIX
 mode-bits and ownership family on `FS` and `OpenFile`, and `FileStatus.permissions` that reads it back;
 `FileAccess`, `CopyOptions`, and `ReflinkMode`; the signal constants,
-`ExitStatus`, `OnExit`, `Process.signal`, `Detached.signal`, and `ProcessConfig.credentials`; `PairKind`, which fixes
+`ExitStatus`, `OnExit`, `ProcessGroup`, `ParentDeath`, `Process.signal`, `Process.signalGroup`, `Process.reapOrphans`,
+`Detached.signal`, and `ProcessConfig`'s `credentials`, `group` and `parentDeath`; `DescriptorKind`, `SocketFamily`,
+`IPProtocol` and `SocketType`; `PairKind`, which fixes
 what kind `Socket.pair`'s ends really are; `FDPoll.watch` and `FDPoll.adopt`; and `Systemd`.
 
 ## Licence

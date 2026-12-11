@@ -46,6 +46,12 @@ object PlatformFixtures:
   // what was restored.
   val spare: CatchableSignal = SignalNumber.SIGUSR1
 
+  // The signals that reach a process but never a handler.
+  val uncatchable: List[SignalNumber] = List(SignalNumber.SIGKILL, SignalNumber.SIGSTOP)
+
+  // The ioctl request that sets a terminal's window size (TIOCSWINSZ).
+  val setWindowSize: Int = 0x5414
+
   // Whether `status` is an ordinary exit carrying `code`.
   def exitedWith(status: ExitStatus, code: Int): Boolean = status == ExitStatus.Exited(code)
 

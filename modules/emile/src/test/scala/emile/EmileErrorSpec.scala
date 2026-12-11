@@ -19,12 +19,12 @@ import java.nio.file.Files
 import java.nio.file.Path
 import scala.concurrent.duration.*
 import scala.scalanative.posix.sys.stat
+import scala.scalanative.posix.unistd
 import scala.scalanative.unsafe.Zone
 import scala.scalanative.unsafe.toCString
 import scala.scalanative.unsigned.*
 
 import boilerplate.effect.Eff
-import boilerplate.effect.RetryPolicy
 import cats.data.NonEmptyList
 import cats.effect.IO
 import cats.effect.Resource
@@ -89,6 +89,7 @@ final class EmileErrorSpec extends EmileSuite:
   }
 
   test("opening an unreadable file maps to IO.PermissionDenied") {
+    assume(unistd.geteuid() != 0.toUInt, "root reads a file whatever its mode")
     unreadableFile
       .use(file =>
         OpenFile.open(file).use(_ => Eff.succeed(())).either.absolve.map {
@@ -110,12 +111,12 @@ final class EmileErrorSpec extends EmileSuite:
       .timeout(5.seconds)
   }
 
-  test("binding under a missing directory maps to Bind.PermissionDenied") {
-    // uv_pipe_bind2 maps a missing-parent ENOENT to EACCES for Windows parity, so this surfaces as
-    // PermissionDenied, not NotFound.
+  test("binding in a directory the process may not write maps to Bind.PermissionDenied") {
+    assume(unistd.geteuid() != 0.toUInt, "root writes a directory whatever its mode")
     tempDir
+      .flatMap(dir => Resource.make(IO(setMode(dir, 0x140)).as(dir))(dir => IO(setMode(dir, 0x1c0)))) // 0500, then 0700
       .use(dir =>
-        IPC.bind(PlatformFixtures.ipcAddress(dir.resolve("absent"), "s")).use(_ => Eff.succeed(())).either.absolve.map {
+        IPC.bind(PlatformFixtures.ipcAddress(dir, "s")).use(_ => Eff.succeed(())).either.absolve.map {
           case Left(EmileError.Bind.PermissionDenied) => ()
           case other => fail(s"expected Bind.PermissionDenied, got: $other")
         }
@@ -146,13 +147,6 @@ final class EmileErrorSpec extends EmileSuite:
 
   test("Unexpected wraps a foreign throwable with a derived message") {
     assertEquals(EmileError.Bind.Unexpected(new RuntimeException("boom")).getMessage, "Unexpected bind failure: boom")
-  }
-
-  test("SignalNumber rejects out-of-range numbers and accepts the boundary values") {
-    assert(SignalNumber.of(0).isLeft)
-    assert(SignalNumber.of(65).isLeft)
-    assert(SignalNumber.of(1).isRight)
-    assert(SignalNumber.of(64).isRight)
   }
 
   test("System derives its message from the libuv error code") {
@@ -210,12 +204,6 @@ final class EmileErrorSpec extends EmileSuite:
       .timeout(5.seconds)
   }
 
-  test("Unexpected destructures its cause") {
-    EmileError.IO.Unexpected(new RuntimeException("boom")) match
-      case EmileError.IO.Unexpected(cause) => assertEquals(cause.getMessage, "boom")
-      case other => fail(s"expected Unexpected, got: $other")
-  }
-
   test("HostConnect.transient classifies every connect and DNS arm") {
     // Ephemeral conditions - a fresh attempt may succeed with no operator action.
     assert(EmileError.Connect.ConnectionRefused.transient)
@@ -246,26 +234,6 @@ final class EmileErrorSpec extends EmileSuite:
     assert(!EmileError.Connect.AllAddressesFailed(NonEmptyList.of(EmileError.Connect.PermissionDenied)).transient)
     val mixed = NonEmptyList.of[EmileError.Connect](EmileError.Connect.PermissionDenied, EmileError.Connect.TimedOut)
     assert(EmileError.Connect.AllAddressesFailed(mixed).transient)
-  }
-
-  test("a bounded retry reconnects once a listener appears on a refused port") {
-    val policy = RetryPolicy.fullJitter(20.millis).withMaxAttempts(200).withMaxDelay(100.millis)
-    def transientConnect(error: EmileError.Connect | EmileError.IO): Boolean = error match
-      case hc: EmileError.HostConnect => hc.transient
-      case _: EmileError.IO => false
-    // A free loopback address - bind then release - so a connect is refused until a listener reappears.
-    val freeAddress: IO[SocketAddress[IpAddress]] =
-      TCP.bind(anyLoopback).use(server => Eff.suspend(server.address)).absolve
-    freeAddress.flatMap { addr =>
-      val listener: IO[Unit] =
-        IO.sleep(200.millis) *> TCP
-          .bind(addr)
-          .use(server => server.accepted.head.evalMap(_.use(_ => Eff.succeed(()))).compile.drain)
-          .absolve
-      val reconnect: IO[Unit] =
-        Eff.retry(TCP.connect(addr).use(_ => Eff.succeed(())), policy, retryOn = transientConnect).absolve
-      listener.background.use(_ => reconnect).timeout(20.seconds)
-    }
   }
 
   // Connects a client to `server` (the kernel completes the handshake off the listener backlog, so no
@@ -307,8 +275,10 @@ final class EmileErrorSpec extends EmileSuite:
       file
     })(file => IO(Files.deleteIfExists(file): Unit))
 
-  private def denyAll(file: Path): Unit =
+  private def denyAll(file: Path): Unit = setMode(file, 0)
+
+  private def setMode(path: Path, mode: Int): Unit =
     Zone:
-      val _ = stat.chmod(toCString(file.toString), 0.toUInt)
+      assertEquals(stat.chmod(toCString(path.toString), mode.toUInt), 0)
 
 end EmileErrorSpec

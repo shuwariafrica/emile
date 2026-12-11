@@ -15,11 +15,11 @@
  */
 package emile
 
+import scala.language.experimental.captureChecking
 import scala.scalanative.libc.stdlib
 import scala.scalanative.unsafe.*
 import scala.scalanative.unsigned.*
 
-import boilerplate.Slice
 import boilerplate.effect.Eff
 import boilerplate.effect.EffResource
 import boilerplate.stream.EffPipe
@@ -27,10 +27,10 @@ import boilerplate.stream.EffStream
 import cats.effect.IO
 import fs2.Stream
 
+import emile.unsafe.Buffers
 import emile.unsafe.LibUV
 import emile.unsafe.LibUVPoller
 import emile.unsafe.LiveHandle
-import emile.unsafe.ResizableBuffer
 import emile.unsafe.Routing
 import emile.unsafe.TtyRawRestore
 
@@ -58,6 +58,8 @@ opaque type Tty = StreamState
 
 /** Terminal detection, the [[Tty]] resource, and its terminal-only and byte-stream operations. */
 object Tty:
+
+  export TtySeams.*
 
   /** Whether `fd` refers to a terminal - the `isatty` short-circuit of `uv_guess_handle`. Loop-free
     * and infallible.
@@ -112,29 +114,13 @@ object Tty:
     /** A back-pressured byte stream over a persistent libuv read - terminal input, byte by byte. */
     def reads: EffStream[EmileError.IO, Byte] = StreamCore.reads(tty)
 
-    /** Reads one chunk and hands `f` a borrowed [[boilerplate.Slice Slice]] over the receive
-      * buffer, sparing a copy. The slice is valid only while `f` runs, as the next read reuses the
-      * buffer, so `f` must not retain it. `None` at end of input.
-      */
-    inline def read[E <: Throwable, A](f: Slice => Eff[E, A]): Eff[EmileError.IO | E, Option[A]] =
-      StreamCore.readPtrOnce(tty, f)
-
-    /** Reads continuously, running `onChunk` inline on the owning loop thread with a borrowed
-      * [[boilerplate.Slice Slice]] over each chunk until end of input. `onChunk` must neither block
-      * nor retain its slice past returning; a `Left(e)` stops the read early.
-      */
-    inline def consume[E <: Throwable](onChunk: Slice => Either[E, Unit]): Eff[EmileError.IO | E, Unit] =
-      StreamCore.consumeAll(tty, onChunk)
-
-    /** Write `slice` with no copy. The region is borrowed by the write until the effect completes,
-      * so do not mutate the written range while it is in flight.
-      */
-    inline def write(slice: Slice): Eff[EmileError.IO, Unit] = StreamCore.writeSlice(tty, slice)
-
     /** A pipe that writes every byte the source emits to the terminal, chunk-by-chunk. */
     def writes: EffPipe[EmileError.IO, Byte, Nothing] = StreamCore.writes(tty)
 
   end extension
+
+  // The stream state behind a terminal, for the seams that lend and take its bytes.
+  private[emile] def state(tty: Tty): StreamState = tty
 
   private def fromGuess(code: Int): FdKind = code match
     case LibUV.UV_TTY => FdKind.Tty
@@ -194,7 +180,7 @@ object Tty:
     if rc != 0 then
       stdlib.free(handle)
       Left(initError(rc, fd))
-    else Right(new StreamState(LiveHandle(poller, handle), ResizableBuffer(StreamCore.DefaultReadSize)))
+    else Right(new StreamState(LiveHandle(poller, handle), Buffers.allocate(StreamCore.DefaultReadSize)))
 
   // A non-terminal fd is UV_EINVAL, surfaced with the offending descriptor rather than a bare code.
   private def initError(rc: Int, fd: Int): EmileError.IO =

@@ -15,6 +15,7 @@
  */
 package emile
 
+import java.util.concurrent.atomic.AtomicBoolean
 import scala.annotation.tailrec
 import scala.concurrent.duration.FiniteDuration
 import scala.concurrent.duration.MICROSECONDS
@@ -22,7 +23,6 @@ import scala.scalanative.libc.errno as libcErrno
 import scala.scalanative.libc.stdlib as libcStdlib
 import scala.scalanative.libc.string
 import scala.scalanative.posix.fcntl
-import scala.scalanative.posix.stdlib as posixStdlib
 import scala.scalanative.posix.sys.socket as posixSocket
 import scala.scalanative.posix.sys.un
 import scala.scalanative.posix.time
@@ -30,6 +30,7 @@ import scala.scalanative.posix.unistd
 import scala.scalanative.unsafe.*
 import scala.scalanative.unsigned.*
 
+import boilerplate.CText
 import boilerplate.ValueCodec
 import boilerplate.codec.ASCII
 import boilerplate.effect.Eff
@@ -43,7 +44,6 @@ import cats.effect.IO
   * is not, [[notify]] is a no-op rather than a failure, so a service runs unchanged outside
   * systemd.
   */
-@scala.annotation.internal.sharable
 object Systemd:
 
   /** One assignment in a notification. The service manager ignores assignments it does not know, so
@@ -158,17 +158,21 @@ object Systemd:
     * passed them, or `Nil` when the process was not socket-activated. Wrap one into a server with
     * `TCP.adopt` or `IPC.adopt`.
     *
-    * The descriptors are CLAIMED here: each is marked `FD_CLOEXEC` so a child this process spawns
-    * does not inherit the listeners, and the three `LISTEN_*` variables are removed so a child does
-    * not believe itself activated - which is why a second call answers `Nil`. Call it before
-    * spawning any child, and before starting a thread that reads the environment.
+    * The descriptors are CLAIMED here, once per process: a second call answers `Nil`. Each is
+    * marked `FD_CLOEXEC`, so a child this process spawns does not inherit the listeners. The
+    * environment is left as it is; a child emile spawns inherits it without the `LISTEN_*`
+    * variables.
     */
-  def listenFds: Eff[EmileError.IO, List[ActivatedFd]] = listenFdsFrom(FirstListenFd)
+  def listenFds: Eff[EmileError.IO, List[ActivatedFd]] = listenFdsFrom(FirstListenFd, claimed)
 
-  // As `listenFds`, from a first descriptor named outright rather than the protocol's own - the seam a
-  // suite drives against descriptors it opened itself, since 3 upwards are already held in a live process.
-  private[emile] def listenFdsFrom(first: Int): Eff[EmileError.IO, List[ActivatedFd]] =
-    Eff.lift(IO(claimListenFds(first)))
+  // Set by the first claim that succeeds. Atomic: two layers may claim at once from two threads.
+  private val claimed: AtomicBoolean = new AtomicBoolean(false)
+
+  // As `listenFds`, from a first descriptor named outright rather than the protocol's own, against a
+  // claim of its own - the seam a suite drives against descriptors it opened itself, since 3 upwards
+  // are already held in a live process.
+  private[emile] def listenFdsFrom(first: Int, claim: AtomicBoolean): Eff[EmileError.IO, List[ActivatedFd]] =
+    Eff.lift(IO(if claim.get() then Right(Nil) else claimListenFds(first, claim)))
 
   /** Send one notification datagram carrying every message given, in order.
     *
@@ -223,8 +227,11 @@ object Systemd:
       */
     case Unsupported(value: String)
 
-  /** One descriptor a socket-activated service was handed, with the name its socket unit gave it. */
-  final case class ActivatedFd(fd: Int, name: Option[String]) derives CanEqual
+  /** One descriptor a socket-activated service was handed: the name its socket unit gave it, and
+    * what it is, which a service matches to choose `TCP.adopt` or `IPC.adopt`. A claimed descriptor
+    * is open, so its kind is a socket or another descriptor, never [[DescriptorKind.NotOpen]].
+    */
+  final case class ActivatedFd(fd: Int, name: Option[String], kind: DescriptorKind.Open) derives CanEqual
 
   // sd_listen_fds: the first passed descriptor is 3, the rest follow.
   private inline val FirstListenFd = 3
@@ -259,7 +266,7 @@ object Systemd:
   // descriptor-flag calls the claim is made of.
   // scalafix:off DisableSyntax
 
-  private def claimListenFds(first: Int): Either[EmileError.IO, List[ActivatedFd]] =
+  private def claimListenFds(first: Int, claimOnce: AtomicBoolean): Either[EmileError.IO, List[ActivatedFd]] =
     val passed =
       for
         pid <- environment("LISTEN_PID")
@@ -272,9 +279,8 @@ object Systemd:
         val names = environment("LISTEN_FDNAMES").fold(List.empty[String])(_.split(":", -1).toList)
         claim(first, first + count, first, names, Nil) match
           case Left(error) => Left(error)
-          case Right(claimed) =>
-            clearActivation()
-            Right(claimed)
+          // Only the claim that sets the flag hands the descriptors on.
+          case Right(descriptors) => Right(if claimOnce.compareAndSet(false, true) then descriptors else Nil)
   end claimListenFds
 
   // In order and stopping at the first failure, so a caller never receives a list whose later
@@ -289,12 +295,19 @@ object Systemd:
   ): Either[EmileError.IO, List[ActivatedFd]] =
     if fd >= limit then Right(claimed.reverse)
     else
-      setCloexec(fd) match
+      setCloexec(fd).flatMap(_ => kindOf(fd)) match
         case Left(error) => Left(error)
-        case Right(()) =>
+        case Right(kind) =>
           // "unknown" is what the manager passes for a descriptor its unit gave no name.
           val name = names.lift(fd - first).filter(_ != "unknown")
-          claim(fd + 1, limit, first, names, ActivatedFd(fd, name) :: claimed)
+          claim(fd + 1, limit, first, names, ActivatedFd(fd, name, kind) :: claimed)
+
+  // A descriptor that cannot be read fails the claim, as one that cannot be marked does.
+  private def kindOf(fd: Int): Either[EmileError.IO, DescriptorKind.Open] =
+    DescriptorKind.readNow(fd) match
+      case Right(open: DescriptorKind.Open) => Right(open)
+      case Right(DescriptorKind.NotOpen) => Left(IOMapping.fromCode(ErrorCode.EBADF))
+      case Left(code) => Left(IOMapping.fromCode(ErrorCode(code)))
 
   private def setCloexec(fd: Int): Either[EmileError.IO, Unit] =
     val flags = fcntl.fcntl(fd, fcntl.F_GETFD, 0)
@@ -303,17 +316,12 @@ object Systemd:
     else Right(())
 
   // getenv rather than sys.env: Scala Native snapshots the environment once at startup, and a claim
-  // must see what the manager set and what a previous claim removed.
+  // must see what the manager set.
   private def environment(name: String): Option[String] =
-    Zone:
-      val value = libcStdlib.getenv(toCString(name))
+    CText.of(name).toOption.flatMap { text =>
+      val value = libcStdlib.getenv(text.unsafePtr)
       if value == null then None else Some(fromCString(value))
-
-  private def clearActivation(): Unit =
-    Zone:
-      posixStdlib.unsetenv(toCString("LISTEN_PID")): Unit
-      posixStdlib.unsetenv(toCString("LISTEN_FDS")): Unit
-      posixStdlib.unsetenv(toCString("LISTEN_FDNAMES")): Unit
+    }
 
   // scalafix:on DisableSyntax
 
@@ -373,10 +381,19 @@ object Systemd:
       // pointer is always in bounds; sendto reads it within the call, under a non-moving GC.
       val bytes = payload.getBytes("UTF-8")
       val sent =
-        posixSocket.sendto(fd, bytes.atUnsafe(0), bytes.length.toCSize, 0, addr.asInstanceOf[Ptr[posixSocket.sockaddr]], addrLen)
+        posixSocket.sendto(
+          fd,
+          bytes.atUnsafe(0),
+          bytes.length.toCSize,
+          posixSocket.MSG_NOSIGNAL,
+          addr.asInstanceOf[Ptr[posixSocket.sockaddr]],
+          addrLen
+        )
       val err = libcErrno.errno
       unistd.close(fd): Unit
       if sent.toInt == bytes.length then Right(()) else Left(IOMapping.fromCode(ErrorCode(-err)))
+    end if
+  end send
 
   // systemd's own sockaddr_un_set_path layout: an abstract name is a leading NUL then the bytes,
   // with addrlen EXCLUDING the trailing NUL; a path is the bytes NUL-terminated, with addrlen

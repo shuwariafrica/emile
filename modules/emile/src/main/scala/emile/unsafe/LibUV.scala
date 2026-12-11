@@ -48,8 +48,8 @@ private[emile] object LibUV:
     Timespec
   ]
 
-  // The leading eight `uint64_t` fields of `uv_statfs_t` (`f_type` .. `f_frsize`); the `f_spare[3]` tail is
-  // unread.
+  // The eight `uint64_t` fields `FileSystemInfo` reads, `f_type` .. `f_frsize`: the record an arm's statfs
+  // fills (emile_statfs.c on Linux).
   type Statfs = CStruct8[
     CUnsignedLongLong,
     CUnsignedLongLong,
@@ -103,16 +103,6 @@ private[emile] object LibUV:
   type FSEventCB = CFuncPtr4[Ptr[Byte], CString, CInt, CInt, Unit]
   // The prev / curr uv_stat_t pointers are unused: only the status discriminates appeared/changed.
   type FSPollCB = CFuncPtr4[Ptr[Byte], CInt, Ptr[Byte], Ptr[Byte], Unit]
-  // uv_exit_cb: (process, int64 exit_status, int term_signal). exit_status carries the 8-bit wait code,
-  // term_signal the terminating signal; they are mutually exclusive (one is zero).
-  type ExitCB = CFuncPtr3[Ptr[Byte], CLongLong, CInt, Unit]
-
-  // `uv_stdio_container_t`: `flags` at offset 0, the `union { uv_stream_t* stream; int fd; }` at offset 8. A
-  // create-pipe slot sets `_2` to the parent `uv_pipe_t`; an inherit-fd slot writes the int into the union's
-  // low bytes by reinterpreting `_2` as `Ptr[CInt]`.
-  type StdioContainer = CStruct2[CInt, Ptr[Byte]]
-
-  type ProcessOptions = LibUVLayout.ProcessOptions
 
   // uv_handle_type ordinals (for uv_handle_size, and the values uv_guess_handle returns).
   inline val UV_ASYNC = 1
@@ -120,7 +110,6 @@ private[emile] object LibUV:
   inline val UV_FS_POLL = 4
   inline val UV_NAMED_PIPE = 7
   inline val UV_POLL = 8
-  inline val UV_PROCESS = 10
   inline val UV_TCP = 12
   inline val UV_TIMER = 13
   inline val UV_TTY = 14
@@ -190,21 +179,6 @@ private[emile] object LibUV:
   inline val UV_FS_COPYFILE_FICLONE = 0x2
   inline val UV_FS_COPYFILE_FICLONE_FORCE = 0x4
 
-  // uv_stdio_flags. The direction flags are the child's perspective; UV_READABLE_PIPE means the child
-  // reads (parent writes), UV_WRITABLE_PIPE the child writes (parent reads), both together duplex.
-  // UV_NONBLOCK_PIPE (0x40) is deliberately absent: the Unix uv_spawn stdio path ignores it.
-  inline val UV_IGNORE = 0x00
-  inline val UV_CREATE_PIPE = 0x01
-  inline val UV_INHERIT_FD = 0x02
-  inline val UV_READABLE_PIPE = 0x10
-  inline val UV_WRITABLE_PIPE = 0x20
-
-  // uv_process_flags emile drives. SETUID / SETGID gate the uid / gid fields; DETACHED makes the child
-  // a session leader whose loop reference is dropped by uv_unref. The Windows-only flags are omitted.
-  inline val UV_PROCESS_SETUID = 0x01
-  inline val UV_PROCESS_SETGID = 0x02
-  inline val UV_PROCESS_DETACHED = 0x08
-
   export LibUVExtern.*
 
 end LibUV
@@ -218,6 +192,8 @@ private[unsafe] object LibUVExtern:
   def uv_loop_alive(loop: Ptr[Byte]): CInt = extern
   def uv_loop_configure(loop: Ptr[Byte], option: CInt, args: Any*): CInt = extern
   def uv_loop_size(): CSize = extern
+  def uv_loop_get_data(loop: Ptr[Byte]): Ptr[Byte] = extern
+  def uv_loop_set_data(loop: Ptr[Byte], data: CVoidPtr): Unit = extern
   // Never @blocking, and only ever asked not to wait (UV_RUN_NOWAIT). A callback libuv runs from
   // inside a @blocking call re-enters the runtime through the lock a collection holds, which
   // serialises every loop's callbacks, and runs while cats-effect counts the worker parked. The
@@ -229,14 +205,15 @@ private[unsafe] object LibUVExtern:
 
   def uv_handle_size(handleType: CInt): CSize = extern
   def uv_handle_get_data(handle: Ptr[Byte]): Ptr[Byte] = extern
-  def uv_handle_set_data(handle: Ptr[Byte], data: Ptr[Byte]): Unit = extern
+  def uv_handle_set_data(handle: Ptr[Byte], data: CVoidPtr | Null): Unit = extern
+  def uv_handle_get_loop(handle: Ptr[Byte]): Ptr[Byte] = extern
   def uv_close(handle: Ptr[Byte], closeCb: LibUV.CloseCB): Unit = extern
   def uv_is_closing(handle: Ptr[Byte]): CInt = extern
   def uv_fileno(handle: Ptr[Byte], fd: Ptr[CInt]): CInt = extern
 
   def uv_req_size(reqType: CInt): CSize = extern
   def uv_req_get_data(req: Ptr[Byte]): Ptr[Byte] = extern
-  def uv_req_set_data(req: Ptr[Byte], data: Ptr[Byte]): Unit = extern
+  def uv_req_set_data(req: Ptr[Byte], data: CVoidPtr | Null): Unit = extern
   def uv_cancel(req: Ptr[Byte]): CInt = extern
 
   def uv_async_init(loop: Ptr[Byte], handle: Ptr[Byte], asyncCb: LibUV.AsyncCB): CInt = extern
@@ -351,14 +328,7 @@ private[unsafe] object LibUVExtern:
   def uv_signal_start(handle: Ptr[Byte], signalCb: LibUV.SignalCB, signum: CInt): CInt = extern
   def uv_signal_stop(handle: Ptr[Byte]): CInt = extern
 
-  // uv_process_t: uv_spawn forks and execs, returning a failed fork's or exec's error
-  // synchronously. uv_unref drops the handle's loop reference for a detached child; uv_process_kill
-  // uv_kill send a signal by handle / pid; uv_disable_stdio_inheritance is a best-effort CLOEXEC sweep.
-  def uv_spawn(loop: Ptr[Byte], handle: Ptr[Byte], options: Ptr[LibUV.ProcessOptions]): CInt = extern
-  def uv_process_kill(handle: Ptr[Byte], signum: CInt): CInt = extern
-  def uv_kill(pid: CInt, signum: CInt): CInt = extern
-  def uv_process_get_pid(handle: Ptr[Byte]): CInt = extern
-  def uv_unref(handle: Ptr[Byte]): Unit = extern
+  // A best-effort close-on-exec sweep over the descriptors this process inherited.
   def uv_disable_stdio_inheritance(): Unit = extern
 
   // uv_tty_t (a uv_stream_t): a terminal handle. The 4th uv_tty_init parameter is deprecated and
@@ -458,7 +428,6 @@ private[unsafe] object LibUVExtern:
 
   def uv_fs_stat(loop: Ptr[Byte], req: Ptr[Byte], path: CString, cb: LibUV.FSCB): CInt = extern
   def uv_fs_lstat(loop: Ptr[Byte], req: Ptr[Byte], path: CString, cb: LibUV.FSCB): CInt = extern
-  def uv_fs_statfs(loop: Ptr[Byte], req: Ptr[Byte], path: CString, cb: LibUV.FSCB): CInt = extern
   def uv_fs_realpath(loop: Ptr[Byte], req: Ptr[Byte], path: CString, cb: LibUV.FSCB): CInt = extern
   def uv_fs_access(loop: Ptr[Byte], req: Ptr[Byte], path: CString, mode: CInt, cb: LibUV.FSCB): CInt = extern
   def uv_fs_chmod(loop: Ptr[Byte], req: Ptr[Byte], path: CString, mode: CInt, cb: LibUV.FSCB): CInt = extern

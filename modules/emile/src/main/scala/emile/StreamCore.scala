@@ -16,31 +16,38 @@
 package emile
 
 import scala.scalanative.libc.stdlib
+import scala.scalanative.runtime.Intrinsics
+import scala.scalanative.runtime.fromRawPtr
 import scala.scalanative.unsafe.*
 import scala.scalanative.unsigned.*
 
+import boilerplate.NativeBuffer
+import boilerplate.Read
 import boilerplate.Slice
 import boilerplate.effect.Eff
 import boilerplate.effect.EffResource
 import boilerplate.nullable.*
 import boilerplate.stream.EffPipe
 import boilerplate.stream.EffStream
+import boilerplate.stream.toSlice
 import cats.effect.IO
 import cats.effect.std.unsafe.BoundedQueue
 import fs2.Chunk
 import fs2.Stream
 
-import emile.unsafe.CallbackBridge
+import emile.unsafe.Buffers
+import emile.unsafe.Callback
 import emile.unsafe.LibUV
 import emile.unsafe.LibUVPoller
 import emile.unsafe.LiveHandle
-import emile.unsafe.ResizableBuffer
+import emile.unsafe.Poller
 import emile.unsafe.Routing
+import emile.unsafe.SigPipe
 
 // The mutable per-handle state a uv_stream_t byte stream drives: the live handle, the per-direction
 // read buffer, and the read/write guard flags. A uv_tty_t is a uv_stream_t, so a Tty and a Socket both
 // carry one and share StreamCore; a socket adds its addresses in a subclass.
-private[emile] class StreamState(val live: LiveHandle, val readBuffer: ResizableBuffer):
+private[emile] class StreamState(val live: LiveHandle, val readBuffer: NativeBuffer):
   // Mutual exclusion of a raw-fd sendFile with queued writes and a half-close. sendFile bypasses libuv's
   // write queue (and the FIN ordering uv_shutdown derives from it), so an overlap interleaves on the wire
   // or, against a half-close, sends FIN past the in-flight sendFile and truncates. Owner-confined - every
@@ -62,7 +69,7 @@ end StreamState
 
 // The shared `uv_stream_t` byte-stream engine over `StreamState`: the read modes (`reads`, the one-shot
 // and borrowed reads, `consumeAll`), the write modes (copying, gathering, and zero-copy over a
-// `Slice`), the single-reader guard, and generic reclamation. A `Socket` and a
+// read view), the single-reader guard, and generic reclamation. A `Socket` and a
 // `Tty` are typed facades over it, so the byte surface is defined and tested once and every kind rides
 // the same machinery.
 private[emile] object StreamCore:
@@ -82,31 +89,49 @@ private[emile] object StreamCore:
     _.chunks.foreach(chunk => writeChunk(state, chunk))
 
   // FFI: handle/req allocation null-checks, read-receiver var/null sentinels, stackalloc fd cell for
-  // uv_fileno, chunk-reachability holder, C-bridge asInstanceOf recoveries.
+  // uv_fileno, chunk-reachability holder.
   // scalafix:off DisableSyntax
 
-  // Stored in the handle's data slot; the alloc/read trampolines invoke its two closures, so each read
+  // Found through the handle's data slot; the alloc/read trampolines invoke its two closures, so each read
   // mode supplies its own alloc/deliver behaviour without a dedicated trampoline. deliver receives the
   // live handle libuv called back on, so a read callback never reaches for the stored (freeable) one.
   // terminate fails this mode's own continuation with a given error, for a socket's closeReset to end an
-  // in-flight read that it is about to stop.
-  final private case class ReadReceiver(
-    alloc: (CSize, Ptr[LibUV.Buf]) => Unit,
-    deliver: (Ptr[Byte], CSSize, Ptr[LibUV.Buf]) => Unit,
-    terminate: EmileError.IO => Unit
-  )
+  // in-flight read that it is about to stop, and for a callback whose body threw.
+  final private class ReadReceiver(
+    val alloc: (CSize, Ptr[LibUV.Buf]) => Unit,
+    val deliver: (Ptr[Byte], CSSize, Ptr[LibUV.Buf]) => Unit,
+    val terminate: EmileError.IO => Unit
+  ) extends Callback:
+    def fault(t: Throwable): Unit = terminate(EmileError.IO.Unexpected(t))
 
   // Store a read receiver in the handle's data slot and record its terminal action, so a socket's
   // closeReset can end the read. Paired with clearRead, which removes both.
   private def armReceiver(state: StreamState, handle: Ptr[Byte], receiver: ReadReceiver): Unit =
-    CallbackBridge.store(poller(state), handle, receiver)
+    Poller.store(poller(state), handle, receiver)
     state.readTerminate = receiver.terminate
 
+  // A callback that finds no receiver gives libuv no room, so it reports UV_ENOBUFS to readCb.
   private val allocCb: LibUV.AllocCB = (handle: Ptr[Byte], suggested: CSize, bufOut: Ptr[LibUV.Buf]) =>
-    CallbackBridge.load[ReadReceiver](handle).alloc(suggested, bufOut)
+    Poller.enter(handle)(noRoom(bufOut)) {
+      case receiver: ReadReceiver => receiver.alloc(suggested, bufOut)
+      case _ => noRoom(bufOut)
+    }
 
+  // A read callback that finds no receiver, or whose receiver threw, stops reading: nothing would
+  // take what libuv reads next.
   private val readCb: LibUV.ReadCB = (handle: Ptr[Byte], nread: CSSize, buf: Ptr[LibUV.Buf]) =>
-    CallbackBridge.load[ReadReceiver](handle).deliver(handle, nread, buf)
+    Poller.enter(handle)(abandonRead(handle)) {
+      case receiver: ReadReceiver => receiver.deliver(handle, nread, buf)
+      case _ => abandonRead(handle)
+    }
+
+  private def noRoom(bufOut: Ptr[LibUV.Buf]): Unit =
+    bufOut._1 = fromRawPtr[Byte](Intrinsics.castLongToRawPtr(0L))
+    bufOut._2 = 0.toCSize
+
+  private def abandonRead(handle: Ptr[Byte]): Unit =
+    LibUV.uv_read_stop(handle): Unit
+    Poller.of(LibUV.uv_handle_get_loop(handle))(())(p => Poller.clear(p, handle))
 
   // Record a completed read delivery in the loop's metrics: data or a clean end-of-stream is a success,
   // any other negative status a failure. Called from each receiver on the loop thread.
@@ -170,8 +195,7 @@ private[emile] object StreamCore:
   ): ReadReceiver =
     ReadReceiver(
       alloc = (_, bufOut) =>
-        val ptr = state.readBuffer.ensure(maxBytes)
-        bufOut._1 = ptr
+        bufOut._1 = Buffers.address(state.readBuffer, maxBytes)
         bufOut._2 = maxBytes.toCSize
       ,
       deliver = (handle, nread, buf) =>
@@ -202,24 +226,25 @@ private[emile] object StreamCore:
 
   def readPtrOnce[E <: Throwable, A](
     state: StreamState,
-    f: Slice => Eff[E, A]
+    f: Slice[Read] => Eff[E, A]
   ): Eff[EmileError.IO | E, Option[A]] =
     withReadingApp(state)(readPtrOnceArm(state, f))
 
   // The read failure widens onto the EmileError.IO arm of the union and f's own failure onto the E arm.
-  // The delivered (ptr, len) is framed as a borrowed Slice at the hand-off; f must not retain it.
+  // The delivered length is lent as a read view of the read buffer for the run of the effect f returns,
+  // under the single-reader claim, so no later read overwrites it meanwhile.
   private def readPtrOnceArm[E <: Throwable, A](
     state: StreamState,
-    f: Slice => Eff[E, A]
+    f: Slice[Read] => Eff[E, A]
   ): Eff[EmileError.IO | E, Option[A]] =
-    val delivered: Eff[EmileError.IO | E, Option[(Ptr[Byte], Int)]] = readPtrDeliver(state)
+    val delivered: Eff[EmileError.IO | E, Option[Int]] = readPtrDeliver(state)
     delivered.flatMap:
-      case Some((ptr, len)) => f(Slice.of(ptr, len)).map(Some(_))
+      case Some(len) => f(Buffers.view(state.readBuffer, len)).map(Some(_))
       case None => Eff.succeed(None)
 
-  private def readPtrDeliver(state: StreamState): Eff[EmileError.IO, Option[(Ptr[Byte], Int)]] =
+  private def readPtrDeliver(state: StreamState): Eff[EmileError.IO, Option[Int]] =
     Eff.attempt(
-      IO.async[Option[(Ptr[Byte], Int)]] { cb =>
+      IO.async[Option[Int]] { cb =>
         Routing.onOwner(poller(state)):
           LiveHandle.tryUse(state.live, closedAsync(cb)): handle =>
             armReceiver(state, handle, readPtrReceiver(state, cb))
@@ -235,21 +260,20 @@ private[emile] object StreamCore:
 
   private def readPtrReceiver(
     state: StreamState,
-    cb: Either[Throwable, Option[(Ptr[Byte], Int)]] => Unit
+    cb: Either[Throwable, Option[Int]] => Unit
   ): ReadReceiver =
     ReadReceiver(
       alloc = (suggested, bufOut) =>
         val capacity = if suggested.toInt > 0 then suggested.toInt else DefaultReadSize
-        val ptr = state.readBuffer.ensure(capacity)
-        bufOut._1 = ptr
+        bufOut._1 = Buffers.address(state.readBuffer, capacity)
         bufOut._2 = capacity.toCSize
       ,
-      deliver = (handle, nread, buf) =>
+      deliver = (handle, nread, _) =>
         if nread != 0 then
           stopRead(state, handle)
           val nreadInt = nread.toInt
           recordRead(state, nreadInt)
-          if nreadInt > 0 then cb(Right(Some((buf._1, nreadInt))))
+          if nreadInt > 0 then cb(Right(Some(nreadInt)))
           else if nreadInt == ErrorCode.EOF.value then cb(Right(None))
           else cb(Left(IOMapping.fromCode(ErrorCode(nreadInt)))),
       terminate = err => cb(Left(err))
@@ -294,8 +318,7 @@ private[emile] object StreamCore:
   private def readsReceiver(reads: ReadsState): ReadReceiver =
     ReadReceiver(
       alloc = (_, bufOut) =>
-        val ptr = reads.state.readBuffer.ensure(DefaultReadSize)
-        bufOut._1 = ptr
+        bufOut._1 = Buffers.address(reads.state.readBuffer, DefaultReadSize)
         bufOut._2 = DefaultReadSize.toCSize
       ,
       deliver = (handle, nread, buf) =>
@@ -354,18 +377,18 @@ private[emile] object StreamCore:
       reads.terminated = true
       reads.queue.unsafeTryOffer(Left(err)): Unit
 
-  def consumeAll[E <: Throwable](state: StreamState, onChunk: Slice => Either[E, Unit]): Eff[EmileError.IO | E, Unit] =
+  def consumeAll[E <: Throwable](state: StreamState, onChunk: Slice[Read] => Either[E, Unit]): Eff[EmileError.IO | E, Unit] =
     withReadingApp(state)(consumeAllArm(state, onChunk))
 
   // asyncAttempt folds a registration-time throwable only, so it never sees - and so never mis-wraps - the
   // typed outcome the callback delivers on the same channel. Unexpected is idempotent, so Routing's own
   // AlreadyClosed passes through and only a true defect is wrapped.
-  private def consumeAllArm[E <: Throwable](state: StreamState, onChunk: Slice => Either[E, Unit]): Eff[EmileError.IO | E, Unit] =
+  private def consumeAllArm[E <: Throwable](state: StreamState, onChunk: Slice[Read] => Either[E, Unit]): Eff[EmileError.IO | E, Unit] =
     Eff.asyncAttempt[EmileError.IO | E, Unit](EmileError.IO.Unexpected(_)) { cb =>
       Routing.onOwner(poller(state)):
         LiveHandle.tryUse(state.live, closedConsume(cb)): handle =>
           armReceiver(state, handle, consumeReceiver(state, cb, onChunk))
-          val rc = LibUV.uv_read_start(handle, allocCb, readCb)
+          val rc = LibUV.uv_read_start(handle, allocCb, consumeCb)
           if rc < 0 then
             clearRead(state, handle)
             cb(Left(IOMapping.fromCode(ErrorCode(rc))))
@@ -380,45 +403,56 @@ private[emile] object StreamCore:
   private def consumeReceiver[E <: Throwable](
     state: StreamState,
     cb: Either[EmileError.IO | E, Unit] => Unit,
-    onChunk: Slice => Either[E, Unit]
+    onChunk: Slice[Read] => Either[E, Unit]
   ): ReadReceiver =
+    def deliver(handle: Ptr[Byte], nread: CSSize): Unit =
+      if nread != 0 then
+        val nreadInt = nread.toInt
+        recordRead(state, nreadInt)
+        if nreadInt > 0 then
+          // The program's function: its own throw fails the consume, as the boundary would.
+          val outcome: Either[EmileError.IO | E, Unit] =
+            try Buffers.lend(state.readBuffer, nreadInt)(onChunk)
+            catch case scala.util.control.NonFatal(t) => Left(EmileError.IO.Unexpected(t))
+          outcome match
+            case Right(()) => () // keep the watcher armed for the next chunk
+            case left =>
+              stopRead(state, handle)
+              cb(left)
+        else if nreadInt == ErrorCode.EOF.value then
+          stopRead(state, handle)
+          cb(Right(()))
+        else
+          stopRead(state, handle)
+          cb(Left(IOMapping.fromCode(ErrorCode(nreadInt))))
+        end if
     ReadReceiver(
       alloc = (_, bufOut) =>
-        val ptr = state.readBuffer.ensure(DefaultReadSize)
-        bufOut._1 = ptr
+        bufOut._1 = Buffers.address(state.readBuffer, DefaultReadSize)
         bufOut._2 = DefaultReadSize.toCSize
       ,
-      deliver = (handle, nread, buf) =>
-        if nread != 0 then
-          val nreadInt = nread.toInt
-          recordRead(state, nreadInt)
-          if nreadInt > 0 then
-            val outcome: Either[EmileError.IO | E, Unit] =
-              try onChunk(Slice.of(buf._1, nreadInt))
-              catch case t: Throwable => Left(EmileError.IO.Unexpected(t))
-            outcome match
-              case Right(()) => () // keep the watcher armed for the next chunk
-              case left =>
-                stopRead(state, handle)
-                cb(left)
-          else if nreadInt == ErrorCode.EOF.value then
-            stopRead(state, handle)
-            cb(Right(()))
-          else
-            stopRead(state, handle)
-            cb(Left(IOMapping.fromCode(ErrorCode(nreadInt))))
-      ,
+      deliver = (handle, nread, _) => deliver(handle, nread),
       terminate = err => cb(Left(err))
     )
+  end consumeReceiver
+
+  // A consume's read callback runs the program's function, so it runs with the pass's SIGPIPE span
+  // suspended; otherwise as readCb.
+  private val consumeCb: LibUV.ReadCB = (handle: Ptr[Byte], nread: CSSize, buf: Ptr[LibUV.Buf]) =>
+    Poller.enterUser(handle)(abandonRead(handle)) {
+      case receiver: ReadReceiver => receiver.deliver(handle, nread, buf)
+      case _ => abandonRead(handle)
+    }
 
   // Keeps the written region reachable across the in-flight uv_write, and carries the poller the writeCb
-  // trampoline needs to release the request's anchor.
+  // trampoline counts the write against.
   final private class WriteState(
     val state: StreamState,
     val poller: LibUVPoller,
     val cb: Either[Throwable, Unit] => Unit,
     @scala.annotation.unused val keepAlive: AnyRef
-  )
+  ) extends Callback:
+    def fault(t: Throwable): Unit = cb(Left(EmileError.IO.Unexpected(t)))
 
   def writeChunk(state: StreamState, chunk: Chunk[Byte]): Eff[EmileError.IO, Unit] =
     Eff.attempt(
@@ -429,17 +463,16 @@ private[emile] object StreamCore:
             None
           else
             LiveHandle.tryUse(state.live, closedAsync(cb)): handle =>
-              val slice = chunk.toArraySlice
-              val ptr = slice.values.atUnsafe(slice.offset)
-              submitWrite(state, handle, ptr, slice.length, cb, slice.values)
+              val view = chunk.toSlice
+              submitWrite(state, handle, view.unsafePtr, view.length, cb, view)
               None
       },
       EmileError.IO.Unexpected(_)
     )
 
-  // The keep-alive is the Slice itself: an array-backed slice roots its backing array transitively,
-  // and a pointer-backed slice holds no reference, matching Slice's own caller-keeps-alive contract.
-  def writeSlice(state: StreamState, slice: Slice): Eff[EmileError.IO, Unit] =
+  // The keep-alive is the view itself: a view of an array keeps the array reachable, and a view of
+  // other memory is the caller's to keep alive until the write completes.
+  def writeSlice(state: StreamState, slice: Slice[Read]): Eff[EmileError.IO, Unit] =
     Eff.attempt(
       IO.async[Unit] { cb =>
         Routing.onOwner(poller(state)):
@@ -454,7 +487,7 @@ private[emile] object StreamCore:
       EmileError.IO.Unexpected(_)
     )
 
-  def writeSlices(state: StreamState, slices: Seq[Slice]): Eff[EmileError.IO, Unit] =
+  def writeSlices(state: StreamState, slices: Seq[Slice[Read]]): Eff[EmileError.IO, Unit] =
     Eff.attempt(
       IO.async[Unit] { cb =>
         Routing.onOwner(poller(state)):
@@ -470,12 +503,6 @@ private[emile] object StreamCore:
       EmileError.IO.Unexpected(_)
     )
 
-  // A Chunk's backing array framed as a Slice, for the shared vectored-write path. The Slice roots the
-  // array through its anchor, keeping it reachable across the in-flight write.
-  private def chunkToSlice(chunk: Chunk[Byte]): Slice =
-    val arr = chunk.toArraySlice
-    Slice.of(arr.values, arr.offset, arr.length)
-
   private def submitWrite(
     state: StreamState,
     handle: Ptr[Byte],
@@ -490,34 +517,44 @@ private[emile] object StreamCore:
       val bufs = stackalloc[LibUV.Buf]()
       bufs._1 = base
       bufs._2 = length.toCSize
-      CallbackBridge.storeReq(poller(state), req, new WriteState(state, poller(state), cb, keepAlive))
-      val rc = LibUV.uv_write(req, handle, bufs, 1.toUInt, writeCb)
+      Poller.storeReq(poller(state), req, new WriteState(state, poller(state), cb, keepAlive), cancellable = false)
+      // uv_write can write at once: a peer that has gone raises SIGPIPE inside it, which the span
+      // holds off and takes back, so the write reports EPIPE instead of ending the process.
+      val held = SigPipe.hold()
+      val rc =
+        try LibUV.uv_write(req, handle, bufs, 1.toUInt, writeCb)
+        finally SigPipe.release(held)
       if rc < 0 then
-        CallbackBridge.releaseReq(poller(state), req)
+        Poller.unstoreReq(poller(state), req)
         stdlib.free(req)
         cb(Left(IOMapping.fromCode(ErrorCode(rc))))
-      else
-        state.pendingWrites += 1
-        poller(state).metrics.writeStarted()
+      else written(state)
   end submitWrite
 
+  private def written(state: StreamState): Unit =
+    state.pendingWrites += 1
+    poller(state).writeTaken()
+    poller(state).metrics.writeStarted()
+
   private val writeCb: LibUV.WriteCB = (req: Ptr[Byte], status: CInt) =>
-    val write = CallbackBridge.loadReq[WriteState](req)
-    CallbackBridge.releaseReq(write.poller, req)
-    stdlib.free(req)
-    write.state.pendingWrites -= 1
-    write.poller.metrics.writeSettled(status)
-    // A local close / closeReset flushes queued writes with UV_ECANCELED; report it as AlreadyClosed
-    // (the local-teardown domain the reader also gets), not a System fault the peer did not cause.
-    if status == ErrorCode.ECANCELED.value then write.cb(Left(EmileError.IO.AlreadyClosed))
-    else if status < 0 then write.cb(Left(IOMapping.fromCode(ErrorCode(status))))
-    else write.cb(Right(()))
+    Poller.enterFinalReq(req)(stdlib.free(req)) {
+      case write: WriteState =>
+        write.state.pendingWrites -= 1
+        write.poller.writeDone()
+        write.poller.metrics.writeSettled(status)
+        // A local close / closeReset flushes queued writes with UV_ECANCELED; report it as AlreadyClosed
+        // (the local-teardown domain the reader also gets), not a System fault the peer did not cause.
+        if status == ErrorCode.ECANCELED.value then write.cb(Left(EmileError.IO.AlreadyClosed))
+        else if status < 0 then write.cb(Left(IOMapping.fromCode(ErrorCode(status))))
+        else write.cb(Right(()))
+      case _ => ()
+    }
 
   def writeChunks(state: StreamState, chunks: Seq[Chunk[Byte]]): Eff[EmileError.IO, Unit] =
     Eff.attempt(
       IO.async[Unit] { cb =>
         Routing.onOwner(poller(state)):
-          val buffers = chunks.iterator.filter(_.nonEmpty).map(chunkToSlice).toVector
+          val buffers = chunks.iterator.filter(_.nonEmpty).map(_.toSlice).toVector
           if buffers.isEmpty then
             cb(Right(()))
             None
@@ -536,7 +573,7 @@ private[emile] object StreamCore:
   private def submitWriteV(
     state: StreamState,
     handle: Ptr[Byte],
-    slices: Vector[Slice],
+    slices: Vector[Slice[Read]],
     cb: Either[Throwable, Unit] => Unit
   ): Unit =
     if state.sendFileActive || state.outputShutdown then cb(Left(EmileError.IO.ConflictingOperation))
@@ -556,7 +593,7 @@ private[emile] object StreamCore:
   private def writeVectored(
     state: StreamState,
     handle: Ptr[Byte],
-    slices: Vector[Slice],
+    slices: Vector[Slice[Read]],
     bufs: Ptr[LibUV.Buf],
     cb: Either[Throwable, Unit] => Unit
   ): Unit =
@@ -569,15 +606,16 @@ private[emile] object StreamCore:
       buf._1 = slice.unsafePtr
       buf._2 = slice.length.toCSize
       i += 1
-    CallbackBridge.storeReq(poller(state), req, new WriteState(state, poller(state), cb, slices))
-    val rc = LibUV.uv_write(req, handle, bufs, nbufs.toUInt, writeCb)
+    Poller.storeReq(poller(state), req, new WriteState(state, poller(state), cb, slices), cancellable = false)
+    val held = SigPipe.hold()
+    val rc =
+      try LibUV.uv_write(req, handle, bufs, nbufs.toUInt, writeCb)
+      finally SigPipe.release(held)
     if rc < 0 then
-      CallbackBridge.releaseReq(poller(state), req)
+      Poller.unstoreReq(poller(state), req)
       stdlib.free(req)
       cb(Left(IOMapping.fromCode(ErrorCode(rc))))
-    else
-      state.pendingWrites += 1
-      poller(state).metrics.writeStarted()
+    else written(state)
   end writeVectored
 
   private def allocBufs(nbufs: Int): Ptr[LibUV.Buf] =
@@ -585,7 +623,7 @@ private[emile] object StreamCore:
     if bufs == null then throw new OutOfMemoryError("emile: uv_buf_t array allocation failed")
     else bufs.asInstanceOf[Ptr[LibUV.Buf]]
 
-  def tryWriteSlice(state: StreamState, slice: Slice): Eff[EmileError.IO, Int] =
+  def tryWriteSlice(state: StreamState, slice: Slice[Read]): Eff[EmileError.IO, Int] =
     Eff.lift(
       Routing.onOwner(poller(state)):
         LiveHandle.tryUse[Either[EmileError.IO, Int]](state.live, Left(EmileError.IO.AlreadyClosed)): handle =>
@@ -595,7 +633,10 @@ private[emile] object StreamCore:
             val bufs = stackalloc[LibUV.Buf]()
             bufs._1 = slice.unsafePtr
             bufs._2 = slice.length.toCSize
-            val rc = LibUV.uv_try_write(handle, bufs, 1.toUInt)
+            val held = SigPipe.hold()
+            val rc =
+              try LibUV.uv_try_write(handle, bufs, 1.toUInt)
+              finally SigPipe.release(held)
             // uv_try_write returns the bytes accepted now; UV_EAGAIN means the buffer is full, so zero.
             if rc >= 0 then Right(rc)
             else if rc == ErrorCode.EAGAIN.value then Right(0)
@@ -638,7 +679,7 @@ private[emile] object StreamCore:
   // Clear the read-callback slot and its terminal-action record, without stopping the watch - for an
   // arm that failed before the read started.
   private def clearRead(state: StreamState, handle: Ptr[Byte]): Unit =
-    CallbackBridge.clear(poller(state), handle)
+    Poller.clear(poller(state), handle)
     state.readTerminate = null
 
   private def stopRead(state: StreamState, handle: Ptr[Byte]): Unit =

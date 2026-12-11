@@ -21,13 +21,16 @@ import com.comcast.ip4s.IpAddress
 import com.comcast.ip4s.SocketAddress
 
 // The arm's sockaddr marshalling. `storageSize` is what a buffer accepting any address family the
-// platform has must be; `write` fills a zeroed buffer of that size; the readers answer None for a
+// platform has must be; `write` fills a zeroed buffer of that size, or answers why it cannot - a zone
+// C cannot be handed - for the operation's invalid-address case; the readers answer None for a
 // family the shared surface does not model, never a partly-read address.
 private[emile] object SockAddr:
 
   val storageSize: Int = ???
 
-  def write(address: SocketAddress[IpAddress], storage: Ptr[Byte]): Unit = ???
+  def write(address: SocketAddress[IpAddress], storage: Ptr[Byte]): Either[String, Unit] = ???
+
+  def check(address: SocketAddress[IpAddress]): Either[String, Unit] = ???
 
   def read(storage: Ptr[Byte]): Option[SocketAddress[IpAddress]] = ???
 

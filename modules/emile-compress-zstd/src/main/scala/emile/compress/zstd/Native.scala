@@ -19,6 +19,7 @@ import scala.scalanative.libc.string
 import scala.scalanative.unsafe.*
 import scala.scalanative.unsigned.*
 
+import boilerplate.Read
 import boilerplate.Slice
 import fs2.Chunk
 
@@ -52,7 +53,7 @@ private[zstd] object Native:
 
   // Compress `input` under `endOp` (ZSTD_e_continue per chunk, ZSTD_e_flush at a boundary,
   // ZSTD_e_end to close the frame), draining the output each call.
-  def encode(cctx: Ptr[Byte], scratchPtr: Ptr[Byte], input: Slice, endOp: Int): Chunk[Byte] =
+  def encode(cctx: Ptr[Byte], scratchPtr: Ptr[Byte], input: Slice[Read], endOp: Int): Chunk[Byte] =
     val in = stackalloc[ZstdBuffer]()
     in._1 = input.unsafePtr; in._2 = input.length.toCSize; in._3 = 0.toCSize
     val out = stackalloc[ZstdBuffer]()
@@ -81,7 +82,7 @@ private[zstd] object Native:
 
   // Decompress `input`, enforcing `budget` on the cumulative output (`total0` carried across calls).
   // A window-too-large refusal (windowLogMax) surfaces here as ZSTD_isError, mapped to Malformed.
-  def decode(dctx: Ptr[Byte], scratchPtr: Ptr[Byte], input: Slice, budget: Budget, total0: Long): Either[CompressError, DecodeStep] =
+  def decode(dctx: Ptr[Byte], scratchPtr: Ptr[Byte], input: Slice[Read], budget: Budget, total0: Long): Either[CompressError, DecodeStep] =
     val in = stackalloc[ZstdBuffer]()
     in._1 = input.unsafePtr; in._2 = input.length.toCSize; in._3 = 0.toCSize
     val out = stackalloc[ZstdBuffer]()
@@ -114,7 +115,4 @@ private[zstd] object Native:
     val _ = string.memcpy(array.atUnsafe(0), scratchPtr, length.toCSize)
     Chunk.array(array)
 
-  def chunkSlice(chunk: Chunk[Byte]): Slice =
-    val arraySlice = chunk.toArraySlice
-    Slice.of(arraySlice.values, arraySlice.offset, arraySlice.length)
 end Native

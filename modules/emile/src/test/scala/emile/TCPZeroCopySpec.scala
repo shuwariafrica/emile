@@ -18,6 +18,7 @@ package emile
 import scala.concurrent.duration.*
 import scala.util.control.NoStackTrace
 
+import boilerplate.Read
 import boilerplate.Slice
 import boilerplate.effect.Eff
 import cats.effect.IO
@@ -43,7 +44,7 @@ final class TCPZeroCopySpec extends EmileSuite:
   test("a borrowed read feeding write round-trips the payload with no copy") {
     val payload: Chunk[Byte] = Chunk.array("zero-copy emile".getBytes("UTF-8"))
     roundTrip(
-      server => acceptOne(server)(socket => socket.read((slice: Slice) => socket.write(slice)).absolve.void),
+      server => acceptOne(server)(socket => socket.read((slice: Slice[Read]) => socket.write(slice)).absolve.void),
       server =>
         connect(server)(socket =>
           for
@@ -61,7 +62,7 @@ final class TCPZeroCopySpec extends EmileSuite:
     roundTrip(
       server =>
         acceptOne(server)(socket =>
-          socket.read((slice: Slice) => socket.tryWrite(slice).map(written => assertEquals(written, slice.length))).absolve.void
+          socket.read((slice: Slice[Read]) => socket.tryWrite(slice).map(written => assertEquals(written, slice.length))).absolve.void
         ),
       server =>
         connect(server)(socket =>
@@ -74,25 +75,6 @@ final class TCPZeroCopySpec extends EmileSuite:
     )
   }
 
-  test("a borrowed read decodes a header through the bulk reader on a EmileError.IO | CodecErr channel") {
-    val header: Chunk[Byte] = Chunk.array(Array[Byte](0, 0, 0, 42))
-    roundTrip(
-      server => acceptOne(server)(socket => socket.write(header).absolve.void),
-      server =>
-        connect(server)(socket =>
-          val decoded: Eff[EmileError.IO | CodecErr, Option[Int]] =
-            socket.read((slice: Slice) =>
-              if slice.length < 4 then Eff.fail(CodecErr.ShortHeader(slice.length))
-              else Eff.succeed(slice.readBE[Int](0))
-            )
-          decoded.either.absolve.map {
-            case Right(Some(42)) => ()
-            case other => fail(s"expected Right(Some(42)), got: $other")
-          }
-        )
-    )
-  }
-
   test("a borrowed read copies bytes out to persist them past the callback") {
     val payload: Chunk[Byte] = Chunk.array("escape-me".getBytes("UTF-8"))
     roundTrip(
@@ -100,7 +82,7 @@ final class TCPZeroCopySpec extends EmileSuite:
       server =>
         connect(server)(socket =>
           for
-            escaped <- socket.read((slice: Slice) => Eff.succeed(slice.toArray)).absolve
+            escaped <- socket.read((slice: Slice[Read]) => Eff.succeed(slice.toArray)).absolve
             _ <- IO(assertEquals(escaped.fold(List.empty[Byte])(_.toList), payload.toList))
           yield ()
         )

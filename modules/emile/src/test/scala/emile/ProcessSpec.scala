@@ -15,17 +15,18 @@
  */
 package emile
 
+import java.nio.file.Files
 import java.nio.file.Path
-import scala.compiletime.testing.typeChecks
+import scala.compiletime.testing.typeCheckErrors
 import scala.concurrent.duration.*
-import scala.scalanative.posix.unistd
 import scala.scalanative.unsafe.*
-import scala.scalanative.unsigned.*
 
+import boilerplate.Read
 import boilerplate.Slice
 import boilerplate.effect.Eff
 import cats.effect.IO
 import cats.effect.Resource
+import cats.syntax.all.*
 
 import emile.unsafe.LibUV
 import emile.unsafe.Routing
@@ -44,10 +45,14 @@ final class ProcessSpec extends EmileSuite:
   }
 
   test("stdin, stdout, and stderr accessors resolve only on a piped stream") {
-    assert(typeChecks("def f(p: Process[StdioState.Piped, StdioState.Piped, StdioState.Piped]) = p.stdin"))
-    assert(typeChecks("def f(p: Process[StdioState.Inherited, StdioState.Piped, StdioState.Piped]) = p.stdout"))
-    assert(!typeChecks("def f(p: Process[StdioState.Inherited, StdioState.Piped, StdioState.Piped]) = p.stdin"))
-    assert(!typeChecks("def f(p: Process[StdioState.Piped, StdioState.Piped, StdioState.Ignored]) = p.stderr"))
+    assertEquals(
+      typeCheckErrors("def f(p: Process[StdioState.Piped, StdioState.Piped, StdioState.Piped]) = (p.stdin, p.stdout, p.stderr)"),
+      Nil
+    )
+    val stdin = typeCheckErrors("def f(p: Process[StdioState.Inherited, StdioState.Piped, StdioState.Piped]) = p.stdin")
+    val stderr = typeCheckErrors("def f(p: Process[StdioState.Piped, StdioState.Piped, StdioState.Ignored]) = p.stderr")
+    assert(stdin.exists(_.message.contains("stdin")), s"stdin on an inherited stream: ${stdin.map(_.message)}")
+    assert(stderr.exists(_.message.contains("stderr")), s"stderr on an ignored stream: ${stderr.map(_.message)}")
   }
 
   test("spawning a missing executable fails with NotFound") {
@@ -64,11 +69,9 @@ final class ProcessSpec extends EmileSuite:
   }
 
   test("spawning a non-executable file fails with PermissionDenied") {
-    Process
-      .spawn(ProcessConfig("/etc/hostname", Nil))
-      .use(_ => Eff.unit)
-      .either
-      .absolve
+    Resource
+      .make(IO(Files.createTempFile("emile-processspec", ".txt")))(file => IO(Files.deleteIfExists(file): Unit))
+      .use(file => Process.spawn(ProcessConfig(file.toString, Nil)).use(_ => Eff.unit).either.absolve)
       .map {
         case Left(EmileError.Spawn.PermissionDenied) => ()
         case other => fail(s"expected Spawn.PermissionDenied, got: $other")
@@ -89,6 +92,23 @@ final class ProcessSpec extends EmileSuite:
         case other => fail(s"expected Spawn.NotFound, got: $other")
       }
       assertEquals(after, before)
+  }
+
+  test("an executable, argument, environment entry or directory holding U+0000 or a lone surrogate is refused") {
+    val refused = List(
+      ProcessConfig(s"${PlatformFixtures.shell}\u0000x", Nil),
+      ProcessConfig(PlatformFixtures.shell.toString, List("-c", "true\u0000x")),
+      ProcessConfig(PlatformFixtures.shell.toString, List("-c", "true\ud800")),
+      ProcessConfig(PlatformFixtures.shell.toString, List("-c", "true")).env(Env.Replace(Map("A" -> "b\u0000c"))),
+      ProcessConfig(PlatformFixtures.shell.toString, List("-c", "true")).cwd(Path.of("/\u0000x"))
+    )
+    refused
+      .traverse(config => Process.spawn(silent(config)).use(_ => Eff.unit).either.absolve)
+      .map(_.zipWithIndex.foreach {
+        case (Left(EmileError.Spawn.InvalidArgument(_)), _) => ()
+        case (other, i) => fail(s"config $i: expected Spawn.InvalidArgument, got: $other")
+      })
+      .timeout(10.seconds)
   }
 
   test("an empty executable path is rejected before libuv with InvalidArgument") {
@@ -126,24 +146,6 @@ final class ProcessSpec extends EmileSuite:
       .timeout(10.seconds)
   }
 
-  test("an inherited close-on-exec descriptor is handed to the child as fd 3") {
-    pipeResource.use { (readFd, writeFd) =>
-      Process
-        .spawn(
-          ProcessConfig(PlatformFixtures.shell.toString, List("-c", "cat <&3")).ignoreStdin.ignoreStderr
-            .extraFds(List(ExtraFd.InheritFd(readFd)))
-        )
-        .use { p =>
-          IO(writeString(writeFd, "FD3_PAYLOAD_ABC")) *>
-            IO(closeFd(writeFd)) *>
-            readAll(p.stdout)
-        }
-        .map(out => assertEquals(out, "FD3_PAYLOAD_ABC"))
-        .absolve
-        .timeout(10.seconds)
-    }
-  }
-
   test("a piped extra descriptor round-trips through extraInput") {
     Process
       .spawn(
@@ -174,11 +176,15 @@ final class ProcessSpec extends EmileSuite:
   }
 
   test("cwd runs the child in the given working directory") {
-    Process
-      .spawn(silentIn(ProcessConfig(PlatformFixtures.shell.toString, List("-c", "pwd"))).cwd(Path.of("/tmp")))
-      .use(p => readAll(p.stdout).map(_.trim))
-      .map(out => assertEquals(out, "/tmp"))
-      .absolve
+    Resource
+      .make(IO(Files.createTempDirectory("emile-processspec")))(dir => IO(Files.deleteIfExists(dir): Unit))
+      .use(dir =>
+        Process
+          .spawn(silentIn(ProcessConfig(PlatformFixtures.shell.toString, List("-c", "pwd -P"))).cwd(dir))
+          .use(p => readAll(p.stdout).map(_.trim))
+          .absolve
+          .map(out => assertEquals(out, dir.toRealPath().toString))
+      )
       .timeout(10.seconds)
   }
 
@@ -191,17 +197,19 @@ final class ProcessSpec extends EmileSuite:
       .timeout(15.seconds)
   }
 
-  test("a detached child outlives the loop reference and is killable by pid") {
+  // The keeper names the child by its pidfd, so once it has reaped the child no signal can reach a
+  // process that has since taken the pid.
+  test("a detached child takes kill until the keeper reaps it, then answers AlreadyClosed") {
+    def untilClosed(detached: Detached, left: Int): IO[Unit] =
+      detached.kill.either.absolve.flatMap {
+        case Left(EmileError.IO.AlreadyClosed) => IO.unit
+        case Right(()) if left > 0 => IO.sleep(10.millis) *> untilClosed(detached, left - 1)
+        case other => IO(fail(s"expected AlreadyClosed once reaped, got: $other"))
+      }
     Process
       .spawnDetached(ProcessConfig(PlatformFixtures.sleeper.toString, List("30")).ignoreStdin.ignoreStdout.ignoreStderr)
-      .flatMap { detached =>
-        for
-          _ <- IO(assert(LibUV.uv_kill(Pid.unwrap(detached.pid), 0) == 0, "detached child is alive"))
-          _ <- detached.kill.absolve
-          _ <- IO.sleep(300.millis)
-        yield assert(LibUV.uv_kill(Pid.unwrap(detached.pid), 0) < 0, "detached child died on the by-pid kill")
-      }
       .absolve
+      .flatMap(detached => detached.kill.absolve *> untilClosed(detached, 500))
       .timeout(15.seconds)
   }
 
@@ -221,7 +229,7 @@ final class ProcessSpec extends EmileSuite:
   private def readAll(output: ProcessOutput): Eff[EmileError.IO, String] =
     output.reads.compile.toList.map(chunk => new String(chunk.toArray, "UTF-8"))
 
-  private def bytes(s: String): Slice =
+  private def bytes(s: String): Slice[Read] =
     val array = s.getBytes("UTF-8")
     Slice.of(array, 0, array.length)
 
@@ -238,40 +246,13 @@ final class ProcessSpec extends EmileSuite:
   ): ProcessConfig[StdioState.Ignored, O, StdioState.Ignored] =
     config.ignoreStdin.ignoreStderr
 
-  // A close-on-exec pipe for the InheritFd row, both ends closed on release (a double close is EBADF,
-  // which the helper swallows).
-  private def pipeResource: Resource[IO, (Int, Int)] =
-    Resource.make(IO(openCloexecPipe()))((readFd, writeFd) => IO { closeFd(readFd); closeFd(writeFd) })
-
-  // FFI: raw pipe, write, and close over native descriptors.
-  // scalafix:off DisableSyntax
-
-  // O_CLOEXEC on Linux - so only the descriptor uv_spawn explicitly wires reaches the child.
-  private inline val O_CLOEXEC = 0x80000
-
-  private def openCloexecPipe(): (Int, Int) =
-    val fds = stackalloc[CInt](2)
-    if CPosix.pipe2(fds, O_CLOEXEC) != 0 then throw new RuntimeException("pipe2 failed")
-    (fds(0), fds(1))
-
-  private def writeString(fd: Int, payload: String): Unit = Zone.acquire { implicit z =>
-    val array = payload.getBytes("UTF-8")
-    val buffer = z.alloc(array.length.toCSize).asInstanceOf[Ptr[Byte]]
-    var i = 0
-    while i < array.length do
-      buffer(i) = array(i)
-      i += 1
-    unistd.write(fd, buffer, array.length.toCSize): Unit
-  }
-
-  private def closeFd(fd: Int): Unit = unistd.close(fd): Unit
-
   // Every handle on every worker's loop, each loop walked on its own thread.
   private def handlesHeld: IO[Int] =
     LibUVPollingSystem.allPollers.flatMap(
       _.foldLeft(IO.pure(0))((total, poller) => total.flatMap(sum => Routing.onOwner(poller)(handles(poller.loop) + sum)))
     )
 
+  // scalafix:off DisableSyntax
   private def handles(loop: Ptr[Byte]): Int =
     val count = stackalloc[CInt]()
     !count = 0
@@ -288,8 +269,3 @@ private object ProcessSpec:
     val count = arg.asInstanceOf[Ptr[CInt]]
     !count = !count + 1
   // scalafix:on DisableSyntax
-
-// pipe2 is not in scala-native's POSIX bindings; declared locally to create the close-on-exec pipe.
-@extern
-private object CPosix:
-  def pipe2(fds: Ptr[CInt], flags: CInt): CInt = extern

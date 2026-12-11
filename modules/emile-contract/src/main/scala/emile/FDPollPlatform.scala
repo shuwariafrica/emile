@@ -15,6 +15,7 @@
  */
 package emile
 
+import boilerplate.EnumSet
 import boilerplate.effect.EffResource
 import cats.effect.IO
 
@@ -25,9 +26,9 @@ import cats.effect.IO
 // adopted descriptor and does nothing for a borrowed one.
 private[emile] object FDPollPlatform:
 
-  def watch(fd: Int, events: Set[FDEvent]): EffResource[EmileError.IO, FDPoll] = ???
+  def watch(fd: Int, events: EnumSet[FDEvent]): EffResource[EmileError.IO, FDPoll] = ???
 
-  def adopt(fd: Int, events: Set[FDEvent]): EffResource[EmileError.IO, FDPoll] = ???
+  def adopt(fd: Int, events: EnumSet[FDEvent]): EffResource[EmileError.IO, FDPoll] = ???
 
   private[emile] def admit(fd: Int): Either[EmileError.IO, Unit] = ???
 

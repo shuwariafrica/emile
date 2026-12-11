@@ -28,6 +28,7 @@ import scala.scalanative.posix.sys.socket.sockaddr_storage
 import scala.scalanative.unsafe.*
 import scala.scalanative.unsigned.*
 
+import boilerplate.CText
 import com.comcast.ip4s.IpAddress
 import com.comcast.ip4s.Ipv4Address
 import com.comcast.ip4s.Ipv6Address
@@ -43,10 +44,15 @@ private[emile] object SockAddr:
 
   // Writes `address` into `storage` as a `sockaddr_in` or `sockaddr_in6`. `storage` must be at least
   // `storageSize` bytes and zeroed; an IPv6 zone id is carried as the numeric interface index in
-  // `sin6_scope_id`.
-  def write(address: SocketAddress[IpAddress], storage: Ptr[Byte]): Unit =
+  // `sin6_scope_id`. Left: a zone whose name C cannot be handed, the refusal's detail, for the
+  // operation's own invalid-address case; nothing is written.
+  def write(address: SocketAddress[IpAddress], storage: Ptr[Byte]): Either[String, Unit] =
     val port = htons(address.port.value.toUShort)
-    address.host.fold(writeV4(_, storage, port), writeV6(_, storage, port))
+    address.host.fold(v4 => Right(writeV4(v4, storage, port)), writeV6(_, storage, port))
+
+  // What `write` would refuse, checked before any handle is made: a zone C cannot be handed.
+  def check(address: SocketAddress[IpAddress]): Either[String, Unit] =
+    address.host.fold(_ => Right(()), v6 => v6.scopeId.fold(Right(()))(zone => zoneText(zone).map(_ => ())))
 
   // Ptr[Byte] reinterpreted as a typed sockaddr pointer; scala-native has no typed pointer cast.
   // scalafix:off DisableSyntax
@@ -90,21 +96,32 @@ private[emile] object SockAddr:
     sa._2 = port
     copyToPtr(v4.toBytes, sa.at3.asInstanceOf[Ptr[Byte]])
 
-  private def writeV6(v6: Ipv6Address, storage: Ptr[Byte], port: CUnsignedShort): Unit =
-    val sa = storage.asInstanceOf[Ptr[sockaddr_in6]]
-    sa._1 = AF_INET6.toUShort
-    sa._2 = port
-    copyToPtr(v6.toBytes, sa.at4.asInstanceOf[Ptr[Byte]])
-    sa._5 = scopeIndex(v6.scopeId)
+  private def writeV6(v6: Ipv6Address, storage: Ptr[Byte], port: CUnsignedShort): Either[String, Unit] =
+    scopeIndex(v6.scopeId).map { index =>
+      val sa = storage.asInstanceOf[Ptr[sockaddr_in6]]
+      sa._1 = AF_INET6.toUShort
+      sa._2 = port
+      copyToPtr(v6.toBytes, sa.at4.asInstanceOf[Ptr[Byte]])
+      sa._5 = index
+    }
 
   // ip4s carries an IPv6 zone as an interface-name string; the C socket carries it as the numeric
   // interface index in sin6_scope_id (host byte order). A name with no current interface falls back
   // to its numeric form, so a zone is never silently lost on round-trip.
 
-  private def scopeIndex(scopeId: Option[String]): CUnsignedInt =
-    scopeId.fold(0.toUInt) { name =>
-      val index = Zone(if_nametoindex(toCString(name)))
-      if index.toLong != 0L then index else name.toIntOption.fold(0.toUInt)(_.toUInt)
+  private def scopeIndex(scopeId: Option[String]): Either[String, CUnsignedInt] =
+    scopeId.fold(Right(0.toUInt)) { name =>
+      zoneText(name).map { text =>
+        val index = if_nametoindex(text.unsafePtr)
+        if index.toLong != 0L then index else name.toIntOption.fold(0.toUInt)(_.toUInt)
+      }
+    }
+
+  // The zone through the one door for text into C; the refusal's detail names it.
+  private def zoneText(name: String): Either[String, CText] =
+    CText.of(name).left.map {
+      case CText.EmbeddedNul(i) => s"the zone holds U+0000 at index $i, which C reads as its end"
+      case e => s"the zone cannot be handed to C: ${e.getMessage}"
     }
 
   private def scopeName(index: CUnsignedInt): Option[String] =

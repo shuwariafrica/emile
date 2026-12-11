@@ -22,11 +22,12 @@ import scala.scalanative.unsigned.*
 import cats.effect.IO
 import cats.effect.std.unsafe.UnboundedQueue
 
-import emile.unsafe.CallbackBridge
 import emile.unsafe.LibUV
 import emile.unsafe.LibUVPoller
 import emile.unsafe.OpOutcome
+import emile.unsafe.Poller
 import emile.unsafe.Routing
+import emile.unsafe.StatusCompletion
 
 // The per-kind steps the stream bind and connect engines vary in, on the `StreamServer.Acceptor` precedent.
 // One instance per transport, built once by `TCP` and `IPC`; the engine below does everything else.
@@ -51,7 +52,6 @@ final private[emile] class StreamTransport[K <: SocketKind, O](
 // the pre-bind and pre-listen hooks, the bound-address capture, the connect request with its cancellation
 // finaliser, and the cleanup on every failure path. Each transport supplies a `StreamTransport` descriptor
 // and nothing else.
-@scala.annotation.internal.sharable
 private[emile] object StreamTransport:
 
   // FFI: handle / request calloc null-checks and the uv_close cleanup paths for half-built resources.
@@ -127,7 +127,7 @@ private[emile] object StreamTransport:
         else beginConnect(transport, poller, handle, address, cb)
     }
 
-  val freeHandleCb: LibUV.CloseCB = (handle: Ptr[Byte]) => stdlib.free(handle)
+  val freeHandleCb: LibUV.CloseCB = Routing.freeHandleCb
 
   private def allocHandle[K <: SocketKind, O](transport: StreamTransport[K, O]): Ptr[Byte] =
     val handle = stdlib.calloc(1.toCSize, LibUV.uv_handle_size(transport.handleType))
@@ -178,7 +178,7 @@ private[emile] object StreamTransport:
 
   // construct anchored the server in the data slot; clear it before uv_close or it leaks.
   private def closeHalfBuilt[K <: SocketKind](poller: LibUVPoller, handle: Ptr[Byte], rc: Int): Either[EmileError.Bind, StreamServer[K]] =
-    CallbackBridge.clear(poller, handle)
+    Poller.clear(poller, handle)
     LibUV.uv_close(handle, freeHandleCb)
     Left(BindMapping.fromCode(ErrorCode(rc)))
 
@@ -193,10 +193,10 @@ private[emile] object StreamTransport:
     if req == null then
       LibUV.uv_close(handle, freeHandleCb)
       throw new OutOfMemoryError("emile: uv_connect_t allocation failed")
-    CallbackBridge.storeReq(poller, req, connectDeliver(transport, cb, poller, handle))
+    Poller.storeReq(poller, req, connectCompletion(transport, cb, poller, handle), cancellable = false)
     val connectRc = transport.startConnect(req, handle, address)
     if connectRc != 0 then
-      CallbackBridge.releaseReq(poller, req)
+      Poller.unstoreReq(poller, req)
       stdlib.free(req)
       LibUV.uv_close(handle, freeHandleCb)
       cb(Left(ConnectMapping.fromCode(ErrorCode(connectRc))))
@@ -204,41 +204,54 @@ private[emile] object StreamTransport:
     else
       poller.metrics.connectStarted()
       // Cancellation finaliser: uv_close the in-flight handle, which makes connectCb fire with
-      // UV_ECANCELED (its connectDeliver, seeing uv_is_closing, frees only the req) and the close
-      // callback frees the handle.
+      // UV_ECANCELED (its completion, seeing uv_is_closing, leaves the handle to the close callback).
       Some(Routing.onOwner(poller)(abortConnect(handle)))
   end beginConnect
 
   private def abortConnect(handle: Ptr[Byte]): Unit =
     if LibUV.uv_is_closing(handle) == 0 then LibUV.uv_close(handle, freeHandleCb)
 
-  private def connectDeliver[K <: SocketKind, O](
+  private def connectCompletion[K <: SocketKind, O](
     transport: StreamTransport[K, O],
     cb: Either[Throwable, Socket[K]] => Unit,
     poller: LibUVPoller,
     handle: Ptr[Byte]
-  ): (Int, Ptr[Byte]) => Unit =
-    (status, req) =>
-      CallbackBridge.releaseReq(poller, req)
-      stdlib.free(req)
-      if LibUV.uv_is_closing(handle) != 0 then poller.metrics.connectSettled(OpOutcome.Canceled) // cancelled: the finaliser uv_close'd the handle; cb is dead
-      else if status < 0 then
-        LibUV.uv_close(handle, freeHandleCb)
-        poller.metrics.connectSettled(OpOutcome.Errored)
-        cb(Left(ConnectMapping.fromCode(ErrorCode(status))))
-      else
-        transport.captureConnected(handle) match
-          case Left(error) =>
-            LibUV.uv_close(handle, freeHandleCb)
-            poller.metrics.connectSettled(OpOutcome.Errored)
-            cb(Left(error))
-          case Right((local, peer)) =>
-            poller.metrics.connectSettled(OpOutcome.Succeeded)
-            cb(Right(Socket.construct[K](handle, poller, local, peer)))
-  end connectDeliver
+  ): StatusCompletion =
+    StatusCompletion(
+      status => connected(transport, cb, poller, handle, status),
+      t =>
+        if LibUV.uv_is_closing(handle) == 0 then LibUV.uv_close(handle, freeHandleCb)
+        cb(Left(EmileError.Connect.Unexpected(t)))
+    )
+
+  private def connected[K <: SocketKind, O](
+    transport: StreamTransport[K, O],
+    cb: Either[Throwable, Socket[K]] => Unit,
+    poller: LibUVPoller,
+    handle: Ptr[Byte],
+    status: Int
+  ): Unit =
+    if LibUV.uv_is_closing(handle) != 0 then poller.metrics.connectSettled(OpOutcome.Canceled) // cancelled: the finaliser uv_close'd the handle; cb is dead
+    else if status < 0 then
+      LibUV.uv_close(handle, freeHandleCb)
+      poller.metrics.connectSettled(OpOutcome.Errored)
+      cb(Left(ConnectMapping.fromCode(ErrorCode(status))))
+    else
+      transport.captureConnected(handle) match
+        case Left(error) =>
+          LibUV.uv_close(handle, freeHandleCb)
+          poller.metrics.connectSettled(OpOutcome.Errored)
+          cb(Left(error))
+        case Right((local, peer)) =>
+          poller.metrics.connectSettled(OpOutcome.Succeeded)
+          cb(Right(Socket.construct[K](handle, poller, local, peer)))
+  end connected
 
   private[emile] val connectCb: LibUV.ConnectCB = (req: Ptr[Byte], status: CInt) =>
-    CallbackBridge.loadReq[(Int, Ptr[Byte]) => Unit](req).apply(status, req)
+    Poller.enterFinalReq(req)(stdlib.free(req)) {
+      case completion: StatusCompletion => completion.complete(status)
+      case _ => ()
+    }
 
   // scalafix:on DisableSyntax
 

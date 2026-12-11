@@ -11,9 +11,8 @@ object EmileCompressNative:
 
   /** zlib-ng, the native (non-compat) DEFLATE codec. `ZLIB_COMPAT=OFF` keeps the `zng_`-prefixed
     * API, whose symbols do not collide with the system libz that scala-native's `java.util.zip`
-    * links; tests are disabled so the build needs no gtest. Runtime CPU detection stays on (the
-    * default), so one archive dispatches SIMD by CPUID. Named `z-ng` after the `libz-ng.a` it
-    * emits.
+    * links; tests are disabled so the build needs no gtest. Built at [[level]]. Named `z-ng` after
+    * the `libz-ng.a` it emits.
     */
   val zlibNg: NativeLibrary =
     NativeLibrary(
@@ -21,7 +20,16 @@ object EmileCompressNative:
       Vendored
         .git("https://github.com/zlib-ng/zlib-ng.git", "2.3.3")
         .cmake()
-        .configure { case _ => Seq("-DZLIB_COMPAT=OFF", "-DZLIB_ENABLE_TESTS=OFF", "-DZLIBNG_ENABLE_TESTS=OFF", "-DWITH_GTEST=OFF") }
+        .configure { case Linux(arch, _) =>
+          Seq(
+            "-DZLIB_COMPAT=OFF",
+            "-DZLIB_ENABLE_TESTS=OFF",
+            "-DZLIBNG_ENABLE_TESTS=OFF",
+            "-DWITH_GTEST=OFF",
+            "-DWITH_RUNTIME_CPU_DETECTION=OFF",
+            s"-DCMAKE_C_FLAGS=-march=${level(arch)}"
+          )
+        }
     )
 
   /** The brotli release emile-compress is verified against. */
@@ -39,7 +47,9 @@ object EmileCompressNative:
       Vendored
         .git(brotliRepository, brotliTag)
         .cmake("brotlienc", "brotlidec", "brotlicommon")
-        .configure { case _ => Seq("-DBROTLI_DISABLE_TESTS=ON", "-DBROTLI_BUILD_TOOLS=OFF") }
+        .configure { case Linux(arch, _) =>
+          Seq("-DBROTLI_DISABLE_TESTS=ON", "-DBROTLI_BUILD_TOOLS=OFF", s"-DCMAKE_C_FLAGS=-march=${level(arch)}")
+        }
     )
 
   /** The zstd release emile-compress is verified against. */
@@ -59,8 +69,24 @@ object EmileCompressNative:
         .git(zstdRepository, zstdTag)
         .cmake("libzstd_static")
         .directory("build/cmake")
-        .configure { case _ =>
-          Seq("-DZSTD_BUILD_SHARED=OFF", "-DZSTD_BUILD_PROGRAMS=OFF", "-DZSTD_BUILD_TESTS=OFF", "-DZSTD_MULTITHREAD_SUPPORT=OFF")
+        .configure { case Linux(arch, _) =>
+          Seq(
+            "-DZSTD_BUILD_SHARED=OFF",
+            "-DZSTD_BUILD_PROGRAMS=OFF",
+            "-DZSTD_BUILD_TESTS=OFF",
+            "-DZSTD_MULTITHREAD_SUPPORT=OFF",
+            s"-DCMAKE_C_FLAGS=-march=${level(arch)} -DDYNAMIC_BMI2=0",
+            s"-DCMAKE_ASM_FLAGS=-march=${level(arch)} -DDYNAMIC_BMI2=0"
+          )
         }
     )
+
+  /** The instruction-set level each codec is built for: x86-64-v2 or armv8-a, with zlib-ng's and
+    * zstd's run-time CPU selection off, so an archive runs on every machine at that level and
+    * selects no code at run time; brotli selects none. A build for a higher level states it in the
+    * same flags of its own copy of these recipes (`-march=x86-64-v3`).
+    */
+  def level(arch: Arch): String = arch match
+    case Arch.X86_64 => "x86-64-v2"
+    case Arch.Aarch64 => "armv8-a"
 end EmileCompressNative
