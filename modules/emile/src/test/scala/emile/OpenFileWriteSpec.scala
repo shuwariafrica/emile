@@ -122,7 +122,9 @@ final class OpenFileWriteSpec extends EmileSuite:
           assert(status.lastModified.seconds > 0L, "modification time not populated")
   }
 
-  test("setTimes sets explicit times, leaves an omitted one, and applies now") {
+  test("setTimes sets each time to the nanosecond, and Now and Omit each apply to either time") {
+    val access = FileTime(1_000_000L, 123456789L)
+    val modify = FileTime(2_000_000L, 999999999L)
     tempDir.use: dir =>
       val path = dir.resolve("times.bin")
       OpenFile
@@ -130,15 +132,19 @@ final class OpenFileWriteSpec extends EmileSuite:
         .use(file =>
           for
             _ <- file.write(Slice.of("t".getBytes("UTF-8")))
-            _ <- file.setTimes(SetTime.At(FileTime(1_000_000L, 0L)), SetTime.At(FileTime(2_000_000L, 0L)))
-            explicit <- file.stat
+            _ <- file.setTimes(SetTime.At(access), SetTime.At(modify))
+            exact <- FS.stat(path)
             _ <- file.setTimes(SetTime.Now, SetTime.Omit)
-            afterNow <- file.stat
+            accessNow <- FS.stat(path)
+            _ <- file.setTimes(SetTime.Omit, SetTime.Now)
+            modifyNow <- FS.stat(path)
           yield
-            assertEquals(explicit.lastAccess.seconds, 1_000_000L)
-            assertEquals(explicit.lastModified.seconds, 2_000_000L)
-            assertEquals(afterNow.lastModified.seconds, 2_000_000L) // Omit left it unchanged
-            assert(afterNow.lastAccess.seconds > 1_000_000L, "Now did not advance the access time")
+            assertEquals(exact.lastAccess, access)
+            assertEquals(exact.lastModified, modify)
+            assert(accessNow.lastAccess.seconds > access.seconds, "Now did not set the access time")
+            assertEquals(accessNow.lastModified, modify, "Omit changed the modification time")
+            assertEquals(modifyNow.lastAccess, accessNow.lastAccess, "Omit changed the access time")
+            assert(modifyNow.lastModified.seconds > modify.seconds, "Now did not set the modification time")
         )
         .absolve
   }

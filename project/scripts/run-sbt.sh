@@ -56,7 +56,7 @@ if [[ "${docker_version}" == *podman* ]]; then
     image="docker.io/${image}"
   fi
 fi
-for env_var in TERM CI SBT_OPTS EMILE_STATIC_LINK; do
+for env_var in TERM CI SBT_OPTS EMILE_STATIC_LINK EMILE_TEST_MODE; do
   if [[ -n "${!env_var:-}" ]]; then
     docker_args+=(-e "$env_var")
   fi

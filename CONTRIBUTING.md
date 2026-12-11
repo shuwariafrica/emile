@@ -29,6 +29,10 @@ whose runner mis-detects musl and pins a stale client version.
 
 Verify counts, never exit codes: a green run with zero executed tests in any module is a failure.
 
+The test binaries link in Scala Native's `releaseFast` mode, as a consumer's release build does, whose collector
+protocol, optimiser and inlining differ from a debug link's. `EMILE_TEST_MODE=debug` links them faster in debug mode
+for an edit loop; a run that decides whether a change is green uses the default.
+
 ### Concurrency stress suite
 
 `emile-stress` holds the concurrency-invariant suites (e.g. `AffinitySpec`), off the default aggregate and run
@@ -122,7 +126,7 @@ compiler actually run over every source, point the cache elsewhere and remove th
 directory:
 
 ```bash
-SBT_LOCAL_CACHE=$(mktemp -d) rm -rf target/out/native0.5/scala-3.9.0/emile
+rm -rf target/out/native0.5/scala-3.9.0/emile
 SBT_LOCAL_CACHE=$(mktemp -d) sbt --server -batch emile/compile
 ```
 

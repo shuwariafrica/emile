@@ -31,21 +31,44 @@ typedef struct emile_spawn_request {
   unsigned uid, gid;
 } emile_spawn_request;
 
-/* What a creation returns: the child, and the anchor of its group where one was asked for. */
+/* The step of a child's creation that failed, in the order they are taken: creating the process,
+ * then the child's own steps. */
+enum {
+  EMILE_STEP_CREATE = 1,        /* creating the process: the keeper's start, or clone itself */
+  EMILE_STEP_SESSION = 2,       /* setsid */
+  EMILE_STEP_GROUP = 3,         /* setpgid */
+  EMILE_STEP_ANCHOR = 4,        /* the group's anchor */
+  EMILE_STEP_DESCRIPTORS = 5,   /* placing the child's descriptors, /dev/null included */
+  EMILE_STEP_DIRECTORY = 6,     /* chdir to the working directory */
+  EMILE_STEP_CREDENTIALS = 7,   /* setgid, setuid */
+  EMILE_STEP_PARENT_DEATH = 8,  /* the parent-death signal, and this process still its parent */
+  EMILE_STEP_SIGNALS = 9,       /* the signal handlers and mask */
+  EMILE_STEP_EXEC = 10          /* the program */
+};
+
+/* What a creation returns: the child, and the anchor of its group where one was asked for; where it
+ * failed, the step that failed. */
 typedef struct emile_child_ids {
   int pid;
   int pidfd;      /* close-on-exec */
   int anchor_pid; /* -1 without EMILE_SPAWN_ANCHOR */
   int anchor;     /* the anchor's pidfd, close-on-exec; -1 without EMILE_SPAWN_ANCHOR */
+  int step;       /* on failure, an EMILE_STEP_*; on success 0 */
 } emile_child_ids;
 
 #include <stdint.h>
 
 /* Creates the child on emile's keeper thread, which lives as long as the process, and returns
- * once the child has executed its program or failed to. 0 with *ids set, or a negated errno: from the
+ * once the child has executed its program or failed to. 0 with *ids set, or a negated errno with
+ * ids->step set (every other field unspecified): from the
  * child's set-up or exec, from clone itself, or from the keeper's start (a kernel before 5.4, or a thread,
  * a probe child, memory, an epoll instance or an eventfd refused), which the next call tries again. */
 int emile_spawn(const emile_spawn_request* request, emile_child_ids* ids);
+
+/* What a child does first: every signal from 1 to SIGRTMAX back to its default, the real-time ones
+ * included, so no handler of the parent's runs between the child's unmask and its exec. Exposed for
+ * the stub's case. */
+void emile_child_default_signals(void);
 
 /* Hands the keeper a child's pidfd: the keeper reaps the child the moment it exits (or, while a tracer
  * holds its exit, or where its epoll did not take the pidfd, at a re-check 1 ms doubling to 100 ms after),

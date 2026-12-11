@@ -44,17 +44,12 @@ object CatchableSignal:
     SignalNumber.of(n) match
       case Left(error) => Left(error)
       case Right(_) =>
-        if n == UncatchableKill || n == UncatchableStop then Left(ValueCodec.Invalid(s"signal $n cannot be caught"))
+        if n == SignalRange.Kill || n == SignalRange.Stop then Left(ValueCodec.Invalid(s"signal $n cannot be caught"))
         else Right(n)
 
   // The author-scoped seam over the representation: a constant read from the target's own headers
   // has already answered the range question `of` would ask.
   private[emile] def trusted(n: Int): CatchableSignal = n
-
-// POSIX fixes these two numbers on every platform emile targets, so CatchableSignal.of can name
-// them without reaching for a platform constant that a Windows arm would not define.
-private inline val UncatchableKill = 9
-private inline val UncatchableStop = 19
 
 /** Construction, validation, and the platform's signal constants for [[SignalNumber]].
   *
@@ -71,8 +66,8 @@ object SignalNumber extends OpaqueType[SignalNumber, Int], OpaqueType.Eq[SignalN
     */
   type Error = ValueCodec.Invalid
 
-  /** Upper bound on a valid signal number - the POSIX `SIGRTMAX` ceiling. */
-  inline val MaxValue = 64
+  /** Upper bound on a valid signal number: this platform's highest, `SIGRTMAX` (64) on Linux. */
+  inline val MaxValue = SignalRange.Max
 
   protected inline def wrap(value: Int): SignalNumber = value
 
@@ -85,7 +80,7 @@ object SignalNumber extends OpaqueType[SignalNumber, Int], OpaqueType.Eq[SignalN
     else Left(ValueCodec.Invalid(s"signal number must be in 1..$MaxValue"))
 
   inline def apply(inline value: Int): SignalNumber =
-    inline if value <= 0 || value > MaxValue then compiletime.error("signal number must be in 1..64")
+    inline if value <= 0 || value > MaxValue then compiletime.error("signal number must be in 1..SignalNumber.MaxValue")
     else wrap(value)
 
   // The author-scoped seam over the protected `wrap`, for a number whose range the platform itself

@@ -110,8 +110,11 @@ object UDPSocket:
       */
     def peerAddress: Eff[EmileError.IO, SocketAddress[IpAddress]] = UDPSocketCore.peerAddressOf(socket)
 
-    /** Join the multicast `group` on `interface` (the local interface address; `None` lets the
-      * kernel choose). Datagrams sent to the group then reach this socket.
+    /** Join the multicast `group` on `interface`; `None` lets the kernel choose. An IPv4 group's
+      * interface is the local interface's address; an IPv6 group's is named by an IPv6 address's
+      * zone, by name or index (`::%eth0`, `::%2`), and one with no zone, or a zone that names no
+      * interface, is refused as [[EmileError.IO.InvalidArgument]]. Datagrams sent to the group then
+      * reach this socket.
       */
     def join(group: IpAddress, interface: Option[IpAddress]): Eff[EmileError.IO, Unit] =
       UDPSocketCore.membership(socket, group, interface, LibUV.UV_JOIN_GROUP)
@@ -120,12 +123,18 @@ object UDPSocket:
     def leave(group: IpAddress, interface: Option[IpAddress]): Eff[EmileError.IO, Unit] =
       UDPSocketCore.membership(socket, group, interface, LibUV.UV_LEAVE_GROUP)
 
-    /** Join the multicast `group` on `interface`, accepting only datagrams from `source`
-      * (source-specific multicast). Fails with the typed `ENOTSUP` on a platform whose libuv
-      * compiled source-specific membership out.
+    /** Join the multicast `group` on `interface`, as [[join]] names it, accepting only datagrams
+      * from `source` (source-specific multicast). Fails with the typed `ENOTSUP` on a platform
+      * whose libuv compiled source-specific membership out.
       */
     def joinSource(group: IpAddress, source: IpAddress, interface: Option[IpAddress]): Eff[EmileError.IO, Unit] =
       UDPSocketCore.sourceMembership(socket, group, source, interface, LibUV.UV_JOIN_GROUP)
+
+    /** Leave the membership of `group` from `source` on `interface` - the reverse of
+      * [[joinSource]], failing as it does.
+      */
+    def leaveSource(group: IpAddress, source: IpAddress, interface: Option[IpAddress]): Eff[EmileError.IO, Unit] =
+      UDPSocketCore.sourceMembership(socket, group, source, interface, LibUV.UV_LEAVE_GROUP)
 
     /** Whether this socket's own multicast sends loop back to local members. */
     def setMulticastLoop(on: Boolean): Eff[EmileError.IO, Unit] =
@@ -135,9 +144,11 @@ object UDPSocket:
     def setMulticastTtl(ttl: Int): Eff[EmileError.IO, Unit] =
       UDPSocketCore.ttlCall(socket, ttl)(handle => LibUV.uv_udp_set_multicast_ttl(handle, ttl))
 
-    /** The local `interface` address for this socket's outgoing multicast datagrams. */
+    /** The interface this socket's outgoing multicast datagrams leave by, named as [[join]] names a
+      * group's.
+      */
     def setMulticastInterface(interface: IpAddress): Eff[EmileError.IO, Unit] =
-      UDPSocketCore.addressCall(socket, interface)(LibUV.uv_udp_set_multicast_interface)
+      UDPSocketCore.multicastInterface(socket, interface)
 
     /** Whether this socket may send to the broadcast address. */
     def setBroadcast(on: Boolean): Eff[EmileError.IO, Unit] =

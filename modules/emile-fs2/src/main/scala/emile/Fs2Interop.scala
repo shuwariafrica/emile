@@ -29,6 +29,8 @@ import fs2.io.net.SocketOption
 import com.comcast.ip4s.GenSocketAddress
 import com.comcast.ip4s.IpAddress
 import com.comcast.ip4s.SocketAddress
+import emile.unsafe.LiveHandle
+import emile.unsafe.Routing
 
 /** fs2-io interop: adapt emile's typed-error [[TCPSocket]] / [[TCPServer]] handles to fs2's
   * `Socket[IO]` and `Stream[IO, Socket[IO]]`. The typed-to-Throwable projection happens through
@@ -117,7 +119,9 @@ object Fs2Interop:
 
     // Deprecated on fs2's Socket / SocketInfo but still abstract, so they must be implemented.
 
-    def isOpen: IO[Boolean] = IO.pure(true)
+    def isOpen: IO[Boolean] =
+      val live = Socket.state(socket).live
+      Routing.onOwner(LiveHandle.poller(live))(LiveHandle.tryUse(live, false)(_ => true))
     def localAddress: IO[SocketAddress[IpAddress]] = IO(socket.address)
     def remoteAddress: IO[SocketAddress[IpAddress]] = IO(socket.peerAddress)
 

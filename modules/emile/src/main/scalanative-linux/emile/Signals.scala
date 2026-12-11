@@ -96,3 +96,10 @@ private[emile] object Signals:
   private val byNumber: Map[Int, String] = named.map((name, signum) => SignalNumber.unwrap(signum) -> name).toMap
 
 end Signals
+
+// The range of Linux's signal numbering, as compile-time constants the shared validation reads: the
+// numbers no handler is ever given (SIGKILL, SIGSTOP), and the highest number, SIGRTMAX.
+private[emile] object SignalRange:
+  inline val Kill = 9
+  inline val Stop = 19
+  inline val Max = 64

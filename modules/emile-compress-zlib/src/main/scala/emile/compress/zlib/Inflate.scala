@@ -50,19 +50,23 @@ object Inflate:
   final class Session private[zlib] (
     private[zlib] val stream: Ptr[ZngStream],
     private[zlib] val scratch: Ptr[Byte],
+    private[zlib] val window: Ptr[Byte],
+    private[zlib] val ending: Ending,
     private[zlib] val budget: Budget
   ):
     private[zlib] var total: Long = 0L // scalafix:ok DisableSyntax.var
-    private[zlib] var finished: Boolean = false // scalafix:ok DisableSyntax.var
+    private[zlib] var place: InflatePlace = InflatePlace.start // scalafix:ok DisableSyntax.var
+    // Set by the release before it frees anything; a plain flag, as one fibre drives a session.
+    private[zlib] var released: Boolean = false // scalafix:ok DisableSyntax.var
 
     // Decompresses the bytes `input` views, for the seam.
     private[zlib] def updateView(input: Slice[Read]): Eff[CompressError, Chunk[Byte]] =
       Decoding.run(
         Eff.delay(
-          Native.inflate(stream, scratch, input, budget, total) match
+          Native.inflate(live, scratch, window, ending, input, budget, total, place) match
             case Right(step) =>
               total = step.total
-              finished = step.finished
+              place = step.place
               Right(step.output)
             case Left(error) => Left(error)
         )
@@ -73,49 +77,82 @@ object Inflate:
       */
     def reset: Eff[Nothing, Unit] =
       IO {
-        val _ = zlibng.zng_inflateReset(stream)
+        val _ = zlibng.zng_inflateReset(live)
         total = 0L
-        finished = false
+        place = InflatePlace.start
       }
 
-    // Fails with Truncated when the pipe's input ended before the codec reached Z_STREAM_END.
+    // Fails with Truncated when the pipe's input ended inside a member or stream, or held none.
     private[zlib] def finishCheck: Eff[CompressError, Unit] =
-      Eff.delay(if finished then Right(()) else Left(CompressError.Truncated))
+      Eff.delay {
+        val _ = live
+        if ending == Ending.Continues || (place.atBoundary && place.completed > 0) then Right(()) else Left(CompressError.Truncated)
+      }
+
+    // The stream, for a call: a session used after its release is the program's error, and reaches no
+    // freed state.
+    private def live: Ptr[ZngStream] =
+      if released then throw new IllegalStateException("emile: a zlib-ng inflate session was used after its release") // scalafix:ok DisableSyntax.throw
+      stream
   end Session
 
   /** The [[Session]]'s update, from [[InflateSeams]]. */
   object Session:
     export InflateSeams.*
 
-  /** An inflate context, released (freeing the native stream) when the resource closes. */
+  /** An inflate context, released (freeing the native stream) when the resource closes. Over
+    * [[Framing.Gzip]] it decodes a series of members, zero padding between them skipped; over
+    * [[Framing.Zlib]] one stream, data after it [[CompressError.Malformed]]; over a [[Framing.Raw]]
+    * it goes on after a final block over the same window, as RFC 7692's messages do. A call after
+    * the release fails as a defect.
+    */
   def session(params: InflateParams): EffResource[Nothing, Session] =
-    EffResource.make[Nothing, Session](acquire(params))(release)
+    EffResource.make[Nothing, Session](acquire(params, endingOf(params.framing, raw = Ending.Continues)))(release)
 
-  /** Decompress a byte stream under `params`, failing with [[CompressError.Truncated]] if it ends
-    * before the DEFLATE stream completes.
+  /** Decompress a byte stream under `params`: a gzip stream's members in turn, past zero padding
+    * between them; any other framing's one stream, data after it [[CompressError.Malformed]]. Fails
+    * with [[CompressError.Truncated]] if it ends inside a member or stream, or holds none.
     */
   def decompress(params: InflateParams): EffPipe[CompressError, Byte, Byte] =
     input =>
       Stream
-        .resource(session(params).absolve)
+        .resource(EffResource.make[Nothing, Session](acquire(params, endingOf(params.framing, raw = Ending.One)))(release).absolve)
         .flatMap: session =>
           input.chunks.evalMap(chunk => session.updateView(chunk.toSlice)).flatMap(Stream.chunk) ++
             Stream.exec(session.finishCheck)
 
-  private def acquire(params: InflateParams): Eff[Nothing, Session] =
+  private def endingOf(framing: Framing, raw: Ending): Ending = framing match
+    case Framing.Gzip => Ending.Members
+    case Framing.Zlib => Ending.One
+    case _: Framing.Raw => raw
+
+  private def acquire(params: InflateParams, ending: Ending): Eff[Nothing, Session] =
 
     IO(Native.create()).flatMap: stream =>
       IO(zlibng.zng_inflateInit2(stream, Framing.bits(params.framing)))
         .flatMap: code =>
-          if code == ZConst.Ok then IO(new Session(stream, Native.scratch(), params.budget))
+          if code == ZConst.Ok then
+            IO(
+              new Session(
+                stream,
+                Native.scratch(),
+                if ending == Ending.Continues then Native.window() else Native.none,
+                ending,
+                params.budget
+              )
+            )
           else
             IO(Native.freeStream(stream)) *>
               IO.raiseError(CompressError.Unexpected(new IllegalStateException(s"zlib-ng inflateInit2 failed with code $code")))
 
+  // A second release does nothing.
   private def release(session: Session): Eff[Nothing, Unit] =
     IO {
-      val _ = zlibng.zng_inflateEnd(session.stream)
-      Native.free(session.scratch)
-      Native.freeStream(session.stream)
+      if !session.released then
+        session.released = true
+        val _ = zlibng.zng_inflateEnd(session.stream)
+        Native.free(session.scratch)
+        if session.ending == Ending.Continues then Native.free(session.window)
+        Native.freeStream(session.stream)
     }
 end Inflate

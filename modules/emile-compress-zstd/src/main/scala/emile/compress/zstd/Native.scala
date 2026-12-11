@@ -28,7 +28,7 @@ import emile.compress.CompressError
 
 // One decode iteration's yield: the output produced, the running output total (for the budget), and
 // whether ZSTD_decompressStream reported a complete frame (return 0).
-final private[zstd] case class DecodeStep(output: Chunk[Byte], total: Long, finished: Boolean)
+final private[zstd] case class DecodeStep(output: Chunk[Byte], total: Long, atBoundary: Boolean, frames: Int)
 
 // All zstd FFI: context creation, the two ZSTD_Buffer drain loops, and the buffer conversions.
 private[zstd] object Native:
@@ -47,7 +47,10 @@ private[zstd] object Native:
 
   def isNull(context: Ptr[Byte]): Boolean = context == null // scalafix:ok DisableSyntax.null
 
-  def scratch(): Ptr[Byte] = scala.scalanative.libc.stdlib.malloc(ZConst.ScratchSize.toCSize)
+  def scratch(): Ptr[Byte] =
+    val pointer = scala.scalanative.libc.stdlib.malloc(ZConst.ScratchSize.toCSize)
+    if pointer == null then throw new OutOfMemoryError("emile: zstd scratch buffer allocation failed") // scalafix:ok DisableSyntax
+    pointer
 
   def free(pointer: Ptr[Byte]): Unit = scala.scalanative.libc.stdlib.free(pointer)
 
@@ -81,12 +84,23 @@ private[zstd] object Native:
   end encodeLoop
 
   // Decompress `input`, enforcing `budget` on the cumulative output (`total0` carried across calls).
-  // A window-too-large refusal (windowLogMax) surfaces here as ZSTD_isError, mapped to Malformed.
-  def decode(dctx: Ptr[Byte], scratchPtr: Ptr[Byte], input: Slice[Read], budget: Budget, total0: Long): Either[CompressError, DecodeStep] =
+  // zstd data is one or more frames (RFC 8878): after a frame ends the rest of the input is presented
+  // again, so the next frame, or a skippable one, decodes in the same call. A window-too-large refusal
+  // (windowLogMax) surfaces here as ZSTD_isError, mapped to Malformed.
+  def decode(
+    dctx: Ptr[Byte],
+    scratchPtr: Ptr[Byte],
+    input: Slice[Read],
+    budget: Budget,
+    total0: Long,
+    atBoundary: Boolean,
+    frames: Int
+  ): Either[CompressError, DecodeStep] =
     val in = stackalloc[ZstdBuffer]()
     in._1 = input.unsafePtr; in._2 = input.length.toCSize; in._3 = 0.toCSize
     val out = stackalloc[ZstdBuffer]()
-    decodeLoop(dctx, scratchPtr, in, out, budget, total0, Chunk.empty[Byte])
+    if input.length == 0 then Right(DecodeStep(Chunk.empty[Byte], total0, atBoundary, frames))
+    else decodeLoop(dctx, scratchPtr, in, out, budget, total0, atBoundary, frames, Chunk.empty[Byte])
 
   @annotation.tailrec
   private def decodeLoop(
@@ -96,18 +110,28 @@ private[zstd] object Native:
     out: Ptr[ZstdBuffer],
     budget: Budget,
     total: Long,
+    atBoundary: Boolean,
+    frames: Int,
     acc: Chunk[Byte]
   ): Either[CompressError, DecodeStep] =
     out._1 = scratchPtr; out._2 = ZConst.ScratchSize.toCSize; out._3 = 0.toCSize
+    val before = in._3.toLong
     val code = zstd.ZSTD_decompressStream(dctx, out, in)
     val produced = out._3.toInt
     val next = if produced > 0 then acc ++ copyOut(scratchPtr, produced) else acc
     val total2 = total + produced
     if budget.exceededBy(total2) then Left(CompressError.BudgetExceeded(budget.limit))
     else if zstd.ZSTD_isError(code).toInt != 0 then Left(CompressError.Malformed(fromCString(zstd.ZSTD_getErrorName(code))))
-    else if code.toLong == 0L then Right(DecodeStep(next, total2, true))
-    else if in._3.toInt < in._2.toInt || out._3.toInt == ZConst.ScratchSize then decodeLoop(dctx, scratchPtr, in, out, budget, total2, next)
-    else Right(DecodeStep(next, total2, false))
+    else
+      val more = in._3.toLong < in._2.toLong
+      if code.toLong == 0L then
+        // A frame ended: the next byte begins a frame, and any left goes on in this call.
+        if more then decodeLoop(dctx, scratchPtr, in, out, budget, total2, true, frames + 1, next)
+        else Right(DecodeStep(next, total2, true, frames + 1))
+      else
+        val boundary = atBoundary && in._3.toLong == before
+        if more || out._3.toInt == ZConst.ScratchSize then decodeLoop(dctx, scratchPtr, in, out, budget, total2, boundary, frames, next)
+        else Right(DecodeStep(next, total2, boundary, frames))
   end decodeLoop
 
   private def copyOut(scratchPtr: Ptr[Byte], length: Int): Chunk[Byte] =

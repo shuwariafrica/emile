@@ -31,8 +31,9 @@ object OpenFileSeams:
 
     /** Writes every byte `s` views at the current position, advancing it. The effect reads the
       * bytes when it runs and until it completes, so it cannot outlive a lent view, and the bytes
-      * must not change meanwhile. A short write is completed by resubmitting the rest, so an error,
-      * never a partial write, is what fails.
+      * must not change meanwhile. A cancelled write ends only once no worker reads them, so a
+      * `timeout` around it waits for a write a worker has begun. A short write is completed by
+      * resubmitting the rest, so an error, never a partial write, is what fails.
       */
     def write(s: Slice[Read]^): Eff[EmileError.IO, Unit]^{s} = OpenFile.writeView(file, s.unsafeAssumePure, -1L)
 

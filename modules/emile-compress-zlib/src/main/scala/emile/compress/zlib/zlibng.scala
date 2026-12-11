@@ -48,6 +48,8 @@ private[zlib] object zlibng:
   def zng_inflateInit2(strm: Ptr[ZngStream], windowBits: CInt): CInt = extern
   def zng_inflate(strm: Ptr[ZngStream], flush: CInt): CInt = extern
   def zng_inflateReset(strm: Ptr[ZngStream]): CInt = extern
+  def zng_inflateGetDictionary(strm: Ptr[ZngStream], dictionary: Ptr[Byte], length: Ptr[CUnsignedInt]): CInt = extern
+  def zng_inflateSetDictionary(strm: Ptr[ZngStream], dictionary: Ptr[Byte], length: CUnsignedInt): CInt = extern
   def zng_inflateEnd(strm: Ptr[ZngStream]): CInt = extern
 
 private[zlib] object ZConst:

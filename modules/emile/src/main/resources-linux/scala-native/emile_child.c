@@ -71,25 +71,26 @@ typedef struct child_context {
   int report;   /* the write end of a close-on-exec pipe: exec closes it */
 } child_context;
 
-/* A record on the report pipe: the anchor's pid, or the errno that stopped the child. Eight bytes, so
- * each write is atomic (PIPE_BUF). */
+/* A record on the report pipe: the anchor's pid, or the errno that stopped the child and the step it
+ * stopped at. Twelve bytes, so each write is atomic (PIPE_BUF). */
 enum { REPORT_ANCHOR = 1, REPORT_ERROR = 2 };
 typedef struct report_record {
   int kind;
+  int step;
   int value;
 } report_record;
 
 /* Records go through the pipe, which works whether or not the child shares this process's memory
  * (QEMU user mode and WSL1 do not honour CLONE_VM). */
-static void child_report(child_context* c, int kind, int value) {
-  report_record rec = {kind, value};
+static void child_report(child_context* c, int kind, int step, int value) {
+  report_record rec = {kind, step, value};
   ssize_t n;
   do n = write(c->report, &rec, sizeof rec);
   while (n < 0 && errno == EINTR);
 }
 
-static void child_fail(child_context* c, int error) {
-  child_report(c, REPORT_ERROR, error);
+static void child_fail(child_context* c, int step, int error) {
+  child_report(c, REPORT_ERROR, step, error);
   _exit(127);
 }
 
@@ -143,25 +144,31 @@ static int child_exec(const emile_spawn_request* r) {
   return seen_eacces ? EACCES : last;
 }
 
+void emile_child_default_signals(void) {
+  /* A handler does not survive exec and an ignored disposition would, so the program starts with every
+   * signal at its default. The real-time ones are reset too: a parent's handler on one (the raw
+   * terminal's restore takes them) would otherwise run here between the unmask and exec.
+   * glibc refuses the two it keeps for itself (32 and 33), which stay as they are. */
+  for (int s = 1; s <= SIGRTMAX; s++)
+    if (s != SIGKILL && s != SIGSTOP) signal(s, SIG_DFL);
+}
+
 static int child_main(void* arg) {
   child_context* c = (child_context*)arg;
   const emile_spawn_request* r = c->request;
 
-  /* A handler does not survive exec and an ignored disposition would: the new program starts with
-   * every standard signal at its default. Real-time signals are the C library's own. */
-  for (int s = 1; s < 32; s++)
-    if (s != SIGKILL && s != SIGSTOP) signal(s, SIG_DFL);
+  emile_child_default_signals();
 
   if (r->flags & EMILE_SPAWN_SESSION) {
-    if (setsid() < 0) child_fail(c, errno);
+    if (setsid() < 0) child_fail(c, EMILE_STEP_SESSION, errno);
   } else if (r->flags & EMILE_SPAWN_GROUP) {
-    if (setpgid(0, 0) < 0) child_fail(c, errno);
+    if (setpgid(0, 0) < 0) child_fail(c, EMILE_STEP_GROUP, errno);
     if (r->flags & EMILE_SPAWN_ANCHOR) {
       /* Born in this group, a child of this child's parent with this child's exit signal, 0 (create);
        * CLONE_VFORK holds this child until the anchor has exited, so its stack is free again. */
       pid_t anchor = clone(anchor_main, anchor_stack + ANCHOR_STACK, CLONE_VM | CLONE_VFORK | CLONE_PARENT, NULL);
-      if (anchor < 0) child_fail(c, errno);
-      child_report(c, REPORT_ANCHOR, anchor);
+      if (anchor < 0) child_fail(c, EMILE_STEP_ANCHOR, errno);
+      child_report(c, REPORT_ANCHOR, 0, anchor);
     }
   }
 
@@ -171,20 +178,20 @@ static int child_main(void* arg) {
   for (int i = 0; i < n; i++) {
     int fd = r->fds[i];
     c->scratch[i] = (fd >= 0 && fd < n) ? fcntl(fd, F_DUPFD_CLOEXEC, n) : fd;
-    if (fd >= 0 && fd < n && c->scratch[i] < 0) child_fail(c, errno);
+    if (fd >= 0 && fd < n && c->scratch[i] < 0) child_fail(c, EMILE_STEP_DESCRIPTORS, errno);
   }
   for (int i = 0; i < n; i++) {
     int use = c->scratch[i];
     if (use < 0) {
       if (i > 2) continue;
       use = open("/dev/null", i == 0 ? O_RDONLY | O_CLOEXEC : O_RDWR | O_CLOEXEC);
-      if (use < 0) child_fail(c, errno);
+      if (use < 0) child_fail(c, EMILE_STEP_DESCRIPTORS, errno);
     }
     /* dup2 clears close-on-exec on the slot; the source keeps its own and closes at exec. */
-    if (dup2(use, i) < 0) child_fail(c, errno);
+    if (dup2(use, i) < 0) child_fail(c, EMILE_STEP_DESCRIPTORS, errno);
   }
 
-  if (r->cwd != NULL && chdir(r->cwd) < 0) child_fail(c, errno);
+  if (r->cwd != NULL && chdir(r->cwd) < 0) child_fail(c, EMILE_STEP_DIRECTORY, errno);
 
   if (r->flags & (EMILE_SPAWN_SETUID | EMILE_SPAWN_SETGID)) {
     /* Dropping privilege from root also drops the supplementary groups; a non-root parent cannot,
@@ -192,24 +199,24 @@ static int child_main(void* arg) {
      * multithreaded process broadcast the change to every thread on its thread list, which a
      * CLONE_VM child shares with the parent. */
     (void)syscall(SYS_setgroups, 0, NULL);
-    if ((r->flags & EMILE_SPAWN_SETGID) && syscall(SYS_setgid, r->gid) < 0) child_fail(c, errno);
-    if ((r->flags & EMILE_SPAWN_SETUID) && syscall(SYS_setuid, r->uid) < 0) child_fail(c, errno);
+    if ((r->flags & EMILE_SPAWN_SETGID) && syscall(SYS_setgid, r->gid) < 0) child_fail(c, EMILE_STEP_CREDENTIALS, errno);
+    if ((r->flags & EMILE_SPAWN_SETUID) && syscall(SYS_setuid, r->uid) < 0) child_fail(c, EMILE_STEP_CREDENTIALS, errno);
   }
 
   /* After any credential change, which clears the parent-death signal. A set-user-ID,
    * set-group-ID or file-capability program clears it again at exec. */
   if (r->parent_death_signal != 0) {
-    if (prctl(PR_SET_PDEATHSIG, r->parent_death_signal) < 0) child_fail(c, errno);
+    if (prctl(PR_SET_PDEATHSIG, r->parent_death_signal) < 0) child_fail(c, EMILE_STEP_PARENT_DEATH, errno);
     /* Had this process died between clone and prctl, the signal would never come: the child now
      * belongs to another parent. */
-    if (getppid() != c->parent) child_fail(c, ESRCH);
+    if (getppid() != c->parent) child_fail(c, EMILE_STEP_PARENT_DEATH, ESRCH);
   }
 
   sigset_t none;
   sigemptyset(&none);
-  if (sigprocmask(SIG_SETMASK, &none, NULL) < 0) child_fail(c, errno);
+  if (sigprocmask(SIG_SETMASK, &none, NULL) < 0) child_fail(c, EMILE_STEP_SIGNALS, errno);
 
-  child_fail(c, child_exec(r));
+  child_fail(c, EMILE_STEP_EXEC, child_exec(r));
   return 0;
 }
 
@@ -236,7 +243,7 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t answered = PTHREAD_COND_INITIALIZER;
 static pthread_mutex_t callers = PTHREAD_MUTEX_INITIALIZER;
 static const emile_spawn_request* pending;
-static int answer_rc, answered_flag;
+static int answer_rc, answer_step, answered_flag;
 static emile_child_ids answer_ids;
 
 /* The kept children: slot i holds a pidfd and a generation; a token is (generation << 24) | i, so a
@@ -431,7 +438,10 @@ static void create(const emile_spawn_request* r) {
     if (n < 0 && errno == EINTR) continue;
     if (n != (ssize_t)sizeof rec) break;
     if (rec.kind == REPORT_ANCHOR) anchor_pid = rec.value;
-    else error = rec.value != 0 ? rec.value : EIO;
+    else {
+      error = rec.value != 0 ? rec.value : EIO;
+      answer_step = rec.step;
+    }
   }
   close(report[0]);
   siginfo_t info;
@@ -464,7 +474,7 @@ static void create(const emile_spawn_request* r) {
     return;
   }
   answer_rc = 0;
-  answer_ids = (emile_child_ids){pid, pidfd, anchored ? anchor_pid : -1, anchor};
+  answer_ids = (emile_child_ids){pid, pidfd, anchored ? anchor_pid : -1, anchor, 0};
   /* Recorded on the keeper thread, where the adoption pass runs, so no pass sees this child unrecorded. */
   own_add(pid, pidfd, anchor >= 0);
 }
@@ -634,16 +644,22 @@ static int ensure_started(void) {
 
 int emile_spawn(const emile_spawn_request* request, emile_child_ids* ids) {
   int failed = ensure_started();
-  if (failed != 0) return -failed;
+  if (failed != 0) {
+    ids->step = EMILE_STEP_CREATE;
+    return -failed;
+  }
   pthread_mutex_lock(&callers); /* one creation in flight */
   pthread_mutex_lock(&lock);
   pending = request;
   answered_flag = 0;
+  /* Until the child reports a step of its own, a failure is the process's creation: clone itself. */
+  answer_step = EMILE_STEP_CREATE;
   uint64_t one = 1;
   (void)write(wake, &one, sizeof one);
   while (!answered_flag) pthread_cond_wait(&answered, &lock);
   int rc = answer_rc;
   if (rc == 0) *ids = answer_ids;
+  ids->step = rc == 0 ? 0 : answer_step;
   pthread_mutex_unlock(&lock);
   pthread_mutex_unlock(&callers);
   return rc;
@@ -785,13 +801,29 @@ int emile_child_group_leads(int pidfd, int pgid) {
 #define EMILE_CGROUP1_MAGIC 0x27e0ebL  /* CGROUP_SUPER_MAGIC */
 #define EMILE_CGROUP2_MAGIC 0x63677270L /* CGROUP2_SUPER_MAGIC */
 
-/* A mountinfo line's fields: the mount's root within its filesystem, its mount point, and, after " - ", the
- * filesystem's type and its super options. 0 once parsed. */
-static int mount_fields(char* line, char* root, char* point, char* type, char** options) {
-  if (sscanf(line, "%*s %*s %*s %255s %255s", root, point) != 2) return -1;
+/* A mountinfo line's fields, read in place and as long as the line holds them, so a long root or point is
+ * never read as two fields: the mount's root within its filesystem, its mount point, and, after " - ", the
+ * filesystem's type and the rest (its source and super options). 0 once parsed; -1 for a line of another
+ * shape. */
+static int mount_fields(char* line, char** root, char** point, char** type, char** options) {
   char* sep = strstr(line, " - ");
-  if (sep == NULL || sscanf(sep + 3, "%31s", type) != 1) return -1;
-  *options = sep + 3 + strlen(type);
+  if (sep == NULL) return -1;
+  *sep = '\0';
+  char* field[5];
+  char* p = line;
+  for (int i = 0; i < 5; i++) {
+    if (*p == '\0' || *p == ' ') return -1;
+    field[i] = p;
+    while (*p != ' ' && *p != '\0') p++;
+    if (*p == ' ') *p++ = '\0';
+  }
+  *root = field[3];
+  *point = field[4];
+  *type = sep + 3;
+  char* end = strchr(*type, ' ');
+  if (end == NULL) return -1;
+  *end = '\0';
+  *options = end + 1;
   return 0;
 }
 
@@ -802,40 +834,53 @@ static int mount_fields(char* line, char* root, char* point, char* type, char** 
 static int cgroup_mount(char* out, size_t len) {
   FILE* f = fopen("/proc/self/mountinfo", "re");
   if (f == NULL) return -1;
-  char line[4096], chosen[256] = "";
-  int kind = 0;
+  char *line = NULL, *chosen = NULL;
+  size_t cap = 0;
+  int kind = 0, malformed = 0;
   /* The point: the first cgroup2 mount from its root, else the first v1 one. */
-  while (kind != 2 && fgets(line, sizeof line, f) != NULL) {
-    char root[256], point[256], type[32], *options;
-    if (mount_fields(line, root, point, type, &options) != 0 || strcmp(root, "/") != 0) continue;
+  while (kind != 2 && getline(&line, &cap, f) != -1) {
+    char *root, *point, *type, *options;
+    if (mount_fields(line, &root, &point, &type, &options) != 0) {
+      malformed = 1;
+      break;
+    }
+    if (strcmp(root, "/") != 0) continue;
     int k = strcmp(type, "cgroup2") == 0 ? 2 : strcmp(type, "cgroup") == 0 ? 1 : 0;
     if (k <= kind) continue;
-    snprintf(chosen, sizeof chosen, "%s", point);
+    free(chosen);
+    chosen = strdup(point);
+    if (chosen == NULL) break;
     kind = k;
   }
-  if (kind == 0) {
-    fclose(f);
-    return -1;
-  }
   /* Entries are in mount order, so the last at the point is the topmost; any entry below the point covers a
-   * part of the hierarchy. */
-  rewind(f);
-  size_t n = strlen(chosen);
+   * part of the hierarchy. A line this cannot read could be either, so the hierarchy is not read as whole. */
   int top = 0, below = 0;
-  while (fgets(line, sizeof line, f) != NULL) {
-    char root[256], point[256], type[32], *options;
-    if (mount_fields(line, root, point, type, &options) != 0) continue;
-    if (strcmp(point, chosen) == 0)
-      top = strcmp(root, "/") == 0 && strcmp(type, kind == 2 ? "cgroup2" : "cgroup") == 0;
-    else if (strncmp(point, chosen, n) == 0 && point[n] == '/')
-      below = 1;
+  if (!malformed && chosen != NULL) {
+    rewind(f);
+    size_t n = strlen(chosen);
+    while (getline(&line, &cap, f) != -1) {
+      char *root, *point, *type, *options;
+      if (mount_fields(line, &root, &point, &type, &options) != 0) {
+        malformed = 1;
+        break;
+      }
+      if (strcmp(point, chosen) == 0)
+        top = strcmp(root, "/") == 0 && strcmp(type, kind == 2 ? "cgroup2" : "cgroup") == 0;
+      else if (strncmp(point, chosen, n) == 0 && point[n] == '/')
+        below = 1;
+    }
   }
+  free(line);
   fclose(f);
   struct statfs s;
-  if (!top || below || statfs(chosen, &s) != 0 || s.f_type != (kind == 2 ? EMILE_CGROUP2_MAGIC : EMILE_CGROUP1_MAGIC))
-    return -1;
-  snprintf(out, len, "%s", chosen);
-  return 0;
+  int rc = -1;
+  if (chosen != NULL && !malformed && top && !below && strlen(chosen) < len && statfs(chosen, &s) == 0 &&
+      s.f_type == (kind == 2 ? EMILE_CGROUP2_MAGIC : EMILE_CGROUP1_MAGIC)) {
+    snprintf(out, len, "%s", chosen);
+    rc = 0;
+  }
+  free(chosen);
+  return rc;
 }
 
 /* Counts one listed process if its group is `pgid`. 0, or -1 where its group cannot be read (an LSM refuses
@@ -927,7 +972,7 @@ static int cgroup_walk(int dir, int pgid, int anchor_pid, int* count, int64_t de
 
 /* The count from the cgroup hierarchy: 0 with *count set, -1 where it cannot be made whole, -2 past `deadline`. */
 static int cgroup_count(int pgid, int anchor_pid, int* count, int64_t deadline) {
-  char point[256];
+  char point[PATH_MAX];
   if (cgroup_mount(point, sizeof point) != 0) return -1;
   int dir = open(point, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   if (dir < 0) return -1;
@@ -952,15 +997,22 @@ static int proc_complete(void) {
   if (f == NULL) return 0;
   /* hidepid is shown as a number (Linux 5.4) or a name (5.8): 0 and off hide nothing. */
   int whole = 0;
-  char line[4096];
-  while (fgets(line, sizeof line, f) != NULL) {
-    char root[256], point[256], type[32], *options;
-    if (mount_fields(line, root, point, type, &options) != 0 || strcmp(point, "/proc") != 0) continue;
+  char* line = NULL;
+  size_t cap = 0;
+  while (getline(&line, &cap, f) != -1) {
+    char *root, *point, *type, *options;
+    /* A line this cannot read could be a mount over /proc. */
+    if (mount_fields(line, &root, &point, &type, &options) != 0) {
+      whole = 0;
+      break;
+    }
+    if (strcmp(point, "/proc") != 0) continue;
     char* opt = strcmp(type, "proc") == 0 ? strstr(options, "hidepid=") : NULL;
     if (strcmp(type, "proc") != 0) whole = 0;
     else if (opt == NULL) whole = 1;
     else whole = strncmp(opt + 8, "0", 1) == 0 || strncmp(opt + 8, "off", 3) == 0;
   }
+  free(line);
   fclose(f);
   return whole;
 }

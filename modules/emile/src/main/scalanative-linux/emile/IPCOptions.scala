@@ -34,13 +34,13 @@ enum StalePolicy derives CanEqual:
 /** Options for an [[IPCServer]], applied during [[IPC$ IPC]].bind. Construct from
   * [[IPCOptions$ IPCOptions]].default with `copy`.
   *
-  * @param permissions the socket file's mode bits, applied with `chmod(2)` between the bind and the
-  *   listen, so the socket is never reachable at the umask's mode; `None` leaves what the umask
-  *   yields. Connecting needs write access, so read-only bits serve nobody:
-  *   [[Permissions.ownerOnly ownerOnly]] (`0600`) is the private socket and
-  *   [[Permissions.groupShared groupShared]] (`0660`) the one a daemon shares with a group. A
-  *   filesystem-path server only: an abstract-namespace or autobind socket has no file, and
-  *   permissions on such an address are rejected.
+  * @param permissions the socket file's mode bits, applied between the bind and the listen through
+  *   the bound file, so the socket is never reachable at the umask's mode and a symbolic link put
+  *   in its path's place is refused; `None` leaves what the umask yields. Connecting needs write
+  *   access, so read-only bits serve nobody: [[Permissions.ownerOnly ownerOnly]] (`0600`) is the
+  *   private socket and [[Permissions.groupShared groupShared]] (`0660`) the one a daemon shares
+  *   with a group. A filesystem-path server only: an abstract-namespace or autobind socket has no
+  *   file, and permissions on such an address are rejected.
   * @param listenBacklog the `listen(2)` backlog
   * @param stale what to do about a socket file left behind by a process that died without unlinking
   *   it. [[StalePolicy.Reclaim]] unlinks and rebinds only where a non-blocking connect proves

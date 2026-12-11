@@ -16,6 +16,7 @@
 package emile
 
 import java.nio.charset.StandardCharsets
+import scala.annotation.tailrec
 import scala.scalanative.unsafe.*
 import scala.scalanative.unsigned.*
 
@@ -30,7 +31,8 @@ enum IPCAddress derives CanEqual:
   case Path(value: String)
 
   /** A Linux abstract-namespace name - bound and connected with no filesystem entry, so it leaves
-    * no residue and needs no path permissions.
+    * no residue and needs no path permissions. Its UTF-8 bytes are the name, U+0000 included; a
+    * name holding an unpaired surrogate, which has no UTF-8 encoding, is refused.
     */
   case Abstract(name: String)
 
@@ -87,10 +89,22 @@ object IPCAddress:
 
   // A path is copied into sockaddr_un with its length, and the kernel stops at U+0000, so a path holding
   // one names another file; it is refused, as the one door for text into C refuses it. An abstract
-  // name is bytes, passed with its length, and may hold U+0000.
+  // name is bytes, passed with its length, and may hold U+0000; an unpaired surrogate has no UTF-8
+  // encoding, so a name holding one would bind or connect to another name, and is refused.
   private def pathRefusal(address: IPCAddress): Option[String] = address match
     case IPCAddress.Path(value) => CTexts.of("socket path", value)(identity).left.toOption
+    case IPCAddress.Abstract(name) =>
+      unpairedSurrogate(name, 0).map(i => s"the abstract name holds an unpaired surrogate at index $i, which has no UTF-8 encoding")
     case _ => None
+
+  @tailrec private def unpairedSurrogate(text: String, i: Int): Option[Int] =
+    if i >= text.length then None
+    else
+      val c = text.charAt(i)
+      if Character.isHighSurrogate(c) && i + 1 < text.length && Character.isLowSurrogate(text.charAt(i + 1)) then
+        unpairedSurrogate(text, i + 2)
+      else if Character.isSurrogate(c) then Some(i)
+      else unpairedSurrogate(text, i + 1)
 
   // Whether `address` names a filesystem entry - the only form with a socket file to chmod, to reclaim, or to
   // unlink.

@@ -51,25 +51,35 @@ object Encoder:
     private[brotli] val scratch: Ptr[Byte],
     private[brotli] val placement: Placement
   ):
+    // Set by the release before it frees anything; a plain flag, as one fibre drives a session.
+    private[brotli] var released: Boolean = false // scalafix:ok DisableSyntax.var
 
     // Compresses the bytes `input` views, for the seam.
     private[brotli] def updateView(input: Slice[Read]): Eff[Nothing, Chunk[Byte]] =
-      Placement.run(placement, input.length.toLong, ends = false)(Native.encode(state, scratch, input, BConst.OpProcess))
+      Placement.run(placement, input.length.toLong, ends = false)(Native.encode(live, scratch, input, BConst.OpProcess))
 
     /** Flush pending output at a byte boundary without ending the stream. */
     def flush: Eff[Nothing, Chunk[Byte]] =
-      Placement.run(placement, 0L, ends = true)(Native.encode(state, scratch, Slice.of(scratch, 0), BConst.OpFlush))
+      Placement.run(placement, 0L, ends = true)(Native.encode(live, scratch, Slice.of(scratch, 0), BConst.OpFlush))
 
     /** Finish the stream, emitting any remaining output. */
     def finish: Eff[Nothing, Chunk[Byte]] =
-      Placement.run(placement, 0L, ends = true)(Native.encode(state, scratch, Slice.of(scratch, 0), BConst.OpFinish))
+      Placement.run(placement, 0L, ends = true)(Native.encode(live, scratch, Slice.of(scratch, 0), BConst.OpFinish))
+
+    // The state, for a call: a session used after its release is the program's error, and reaches no
+    // freed state.
+    private def live: Ptr[Byte] =
+      if released then throw new IllegalStateException("emile: a brotli encoder session was used after its release") // scalafix:ok DisableSyntax.throw
+      state
   end Session
 
   /** The [[Session]]'s update, from [[EncoderSeams]]. */
   object Session:
     export EncoderSeams.*
 
-  /** A brotli encoder, released (freeing the native state) when the resource closes. */
+  /** A brotli encoder, released (freeing the native state) when the resource closes. A call after
+    * the release fails as a defect.
+    */
   def session(params: BrotliParams): EffResource[Nothing, Session] =
     EffResource.make[Nothing, Session](acquire(params))(release)
 
@@ -88,10 +98,13 @@ object Encoder:
       if Native.isNull(state) then IO.raiseError(CompressError.Unexpected(new IllegalStateException("brotli encoder allocation failed")))
       else IO(new Session(state, Native.scratch(), Placement.brotli(params.quality, params.lgWin)))
 
+  // A second release does nothing.
   private def release(session: Session): Eff[Nothing, Unit] =
     IO {
-      brotli.BrotliEncoderDestroyInstance(session.state)
-      Native.free(session.scratch)
+      if !session.released then
+        session.released = true
+        brotli.BrotliEncoderDestroyInstance(session.state)
+        Native.free(session.scratch)
     }
 end Encoder
 
@@ -112,12 +125,14 @@ object Decoder:
     private[brotli] val budget: emile.compress.Budget):
     private[brotli] var total: Long = 0L // scalafix:ok DisableSyntax.var
     private[brotli] var finished: Boolean = false // scalafix:ok DisableSyntax.var
+    // Set by the release before it frees anything; a plain flag, as one fibre drives a session.
+    private[brotli] var released: Boolean = false // scalafix:ok DisableSyntax.var
 
     // Decompresses the bytes `input` views, for the seam.
     private[brotli] def updateView(input: Slice[Read]): Eff[CompressError, Chunk[Byte]] =
       Decoding.run(
         Eff.delay(
-          Native.decode(state, scratch, input, budget, total) match
+          Native.decode(live, scratch, input, budget, total, finished) match
             case Right(step) =>
               total = step.total
               finished = step.finished
@@ -127,14 +142,26 @@ object Decoder:
       )
 
     private[brotli] def finishCheck: Eff[CompressError, Unit] =
-      Eff.delay(if finished then Right(()) else Left(CompressError.Truncated))
+      Eff.delay {
+        val _ = live
+        if finished then Right(()) else Left(CompressError.Truncated)
+      }
+
+    // The state, for a call: a session used after its release is the program's error, and reaches no
+    // freed state.
+    private def live: Ptr[Byte] =
+      if released then throw new IllegalStateException("emile: a brotli decoder session was used after its release") // scalafix:ok DisableSyntax.throw
+      state
   end Session
 
   /** The [[Session]]'s update, from [[DecoderSeams]]. */
   object Session:
     export DecoderSeams.*
 
-  /** A brotli decoder, released (freeing the native state) when the resource closes. */
+  /** A brotli decoder, released (freeing the native state) when the resource closes. Its data is
+    * one stream: a byte after its end is [[CompressError.Malformed]]. A call after the release
+    * fails as a defect.
+    */
   def session(params: BrotliDecodeParams): EffResource[Nothing, Session] =
     EffResource.make[Nothing, Session](acquire(params))(release)
 
@@ -155,9 +182,12 @@ object Decoder:
       if Native.isNull(state) then IO.raiseError(CompressError.Unexpected(new IllegalStateException("brotli decoder allocation failed")))
       else IO(new Session(state, Native.scratch(), params.budget))
 
+  // A second release does nothing.
   private def release(session: Session): Eff[Nothing, Unit] =
     IO {
-      brotli.BrotliDecoderDestroyInstance(session.state)
-      Native.free(session.scratch)
+      if !session.released then
+        session.released = true
+        brotli.BrotliDecoderDestroyInstance(session.state)
+        Native.free(session.scratch)
     }
 end Decoder

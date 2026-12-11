@@ -111,6 +111,18 @@ final class ProcessSpec extends EmileSuite:
       .timeout(10.seconds)
   }
 
+  // A child reads an entry's name up to its first `=`, so these would reach it as other variables.
+  test("an environment name that is empty or holds = is refused") {
+    val shell = ProcessConfig(PlatformFixtures.shell.toString, List("-c", "true"))
+    List(shell.env(Env.Replace(Map("PATH=/x:" -> "v"))), shell.env(Env.Extend(Map("" -> "v"))))
+      .traverse(config => Process.spawn(silent(config)).use(_ => Eff.unit).either.absolve)
+      .map(_.zipWithIndex.foreach {
+        case (Left(EmileError.Spawn.InvalidArgument(_)), _) => ()
+        case (other, i) => fail(s"config $i: expected Spawn.InvalidArgument, got: $other")
+      })
+      .timeout(10.seconds)
+  }
+
   test("an empty executable path is rejected before libuv with InvalidArgument") {
     Process
       .spawn(ProcessConfig("", Nil))

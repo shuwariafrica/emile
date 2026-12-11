@@ -32,10 +32,11 @@ import emile.unsafe.Routing
 /** A bounded message queue a foreign thread posts into and the owning worker's loop drains - the
   * one crossing an embedding host needs, and the only one it may use.
   *
-  * A thread the Scala Native runtime did not create must never execute Scala: allocation faults and
-  * monitor identity aliases. So the post side is C that emile ships - `emile_inbox_post(inbox, ptr,
-  * len)` against [[CInbox.unsafeHandle]] - and the first Scala on the path runs on the loop thread,
-  * after libuv has woken it. Acquired through [[CInbox$ CInbox]].
+  * Scala Native 0.5.13 lets a thread it did not create run Scala through an exported method or a
+  * function-pointer callback, but emile's runtime and cats-effect are not shown to work from such a
+  * thread, so a host thread crosses into emile through this queue's C post, which runs no Scala:
+  * `emile_inbox_post(inbox, ptr, len)` against [[CInbox.unsafeHandle]]. The first Scala on the path
+  * runs on the loop thread, after libuv has woken it. Acquired through [[CInbox$ CInbox]].
   */
 opaque type CInbox = CInboxState
 

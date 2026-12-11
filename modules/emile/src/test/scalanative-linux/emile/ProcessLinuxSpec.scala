@@ -18,6 +18,8 @@ package emile
 import java.nio.file.Files
 import java.nio.file.Path
 import scala.concurrent.duration.*
+import scala.scalanative.libc.signal as libcSignal
+import scala.scalanative.libc.stdlib
 import scala.scalanative.posix.errno.ECHILD
 import scala.scalanative.posix.signal as posixSignal
 import scala.scalanative.posix.unistd
@@ -28,6 +30,8 @@ import boilerplate.effect.Eff
 import cats.effect.IO
 import cats.effect.Resource
 import cats.syntax.all.*
+
+import emile.unsafe.SignalDisposition
 
 // The subprocess surface that is this platform's own: sending an arbitrary signal to a child, the
 // terminate-then-force release ladder those signals build, and reading a child's exit whatever this
@@ -295,6 +299,74 @@ final class ProcessLinuxSpec extends EmileSuite:
     ProcessExit.complete(exit, discarded)
     assertEquals(seen.get(), 2, "a waiter was left waiting")
   }
+
+  test("a missing working directory fails at its step, not as a missing program") {
+    Process
+      .spawn(silent(ProcessConfig("/bin/true", Nil).cwd(Path.of("/emile-no-such-directory"))))
+      .use(_ => Eff.succeed(()))
+      .either
+      .absolve
+      .map {
+        case Left(EmileError.Spawn.Setup(SpawnStep.WorkingDirectory, code)) => assertEquals(code, ErrorCode.ENOENT)
+        case other => fail(s"expected the working directory's ENOENT, got: $other")
+      }
+      .timeout(10.seconds)
+  }
+
+  test("a change of identity the kernel refuses fails at its step, not as a forbidden program") {
+    assume(unistd.geteuid() != 0.toUInt, "root may take any identity")
+    Process
+      .spawn(silent(ProcessConfig("/bin/true", Nil).credentials(Uid(0L), Gid(0L))))
+      .use(_ => Eff.succeed(()))
+      .either
+      .absolve
+      .map {
+        case Left(EmileError.Spawn.Setup(SpawnStep.Credentials, code)) => assertEquals(code, ErrorCode.EPERM)
+        case other => fail(s"expected the credentials' EPERM, got: $other")
+      }
+      .timeout(10.seconds)
+  }
+
+  // An exec keeps an ignored signal ignored, so only the child's own reset brings a real-time signal
+  // this process ignores back to its default; the shell's grep reads the mask it inherited.
+  test("a real-time signal this process ignores reaches the child at its default") {
+    val signum = 45
+    ignored(signum)
+      .use(_ =>
+        for
+          own <- IO.blocking(ignoredMask(Files.readString(Path.of("/proc/self/status"))))
+          child <- Process
+                     .spawn(ProcessConfig("/bin/sh", List("-c", "cat /proc/self/status")).ignoreStdin.ignoreStderr)
+                     .use(p => readAll(p.stdout))
+                     .absolve
+        yield
+          assertEquals((own >>> (signum - 1)) & 1L, 1L, "this process does not ignore the signal")
+          assertEquals((ignoredMask(child) >>> (signum - 1)) & 1L, 0L, s"signal $signum reached the child ignored")
+      )
+      .timeout(10.seconds)
+  }
+
+  // The SigIgn mask a /proc status lists.
+  private def ignoredMask(status: String): Long =
+    status.linesIterator
+      .find(_.startsWith("SigIgn:"))
+      .fold(fail("no SigIgn line"))(line => java.lang.Long.parseUnsignedLong(line.drop(7).trim, 16))
+
+  // `signum` ignored by this process for the resource's life, its disposition restored after.
+  private def ignored(signum: Int): Resource[IO, Unit] =
+    Resource
+      .make(IO {
+        val slot = stdlib.malloc(SignalDisposition.slotBytes.toCSize)
+        SignalDisposition.capture(signum, slot)
+        libcSignal.signal(signum, libcSignal.SIG_IGN): Unit
+        slot
+      })(slot =>
+        IO {
+          SignalDisposition.restore(signum, slot)
+          stdlib.free(slot)
+        }
+      )
+      .void
 
   private def exitSeven: IO[Unit] =
     Process
