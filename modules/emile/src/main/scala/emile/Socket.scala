@@ -177,8 +177,10 @@ object Socket:
       * bytes actually sent, which may be fewer than `length` (0 when the socket send buffer is
       * full). It bypasses libuv's write queue, so a concurrent [[write]] or [[endOfOutput]] on the
       * same socket fails fast with [[EmileError.IO.ConflictingOperation]] rather than interleaving
-      * on the wire or truncating at the half-close (sequential `write` then `sendFile` is fine).
-      * For a backpressured whole-file transfer use `file.reads.through(socket.writes)`.
+      * on the wire or truncating at the half-close (sequential `write` then `sendFile` is fine). A
+      * cancelled `sendFile` a worker has begun runs to its end, and a release of the socket or the
+      * file meanwhile closes its descriptor once it returns. For a backpressured whole-file
+      * transfer use `file.reads.through(socket.writes)`.
       */
     @targetName("ext_sendFile")
     inline def sendFile(file: OpenFile, offset: Long, length: Long): Eff[EmileError.IO, Long] =
@@ -340,7 +342,7 @@ object Socket:
           if socket.sendFileActive then cb(Left(EmileError.IO.ConflictingOperation))
           else
             val req = allocShutdownReq()
-            Poller.storeReq(poller(socket), req, shutdownCompletion(cb), cancellable = false)
+            Poller.storeReq(poller(socket), req, shutdownCompletion(cb))
             val rc = LibUV.uv_shutdown(req, handle, shutdownCb)
             if rc < 0 then
               Poller.unstoreReq(poller(socket), req)
@@ -453,41 +455,50 @@ object Socket:
     if rc1 < 0 then
       cb(Left(IOMapping.fromCode(ErrorCode(rc1))))
       None
+    else if !OpenFile.enter(file) then
+      cb(Left(EmileError.IO.AlreadyClosed))
+      None
     else
       val req = allocFsReq()
-      Poller.storeReq(poller(socket), req, sendFileCompletion(socket, cb), cancellable = true)
+      val completion = sendFileCompletion(socket, file, cb)
+      val token = Poller.storeWork(poller(socket), req, completion)
       val rc2 = LibUV.uv_fs_sendfile(poller(socket).loop, req, !fdCell, OpenFile.descriptor(file), offset, length.toCSize, fsCb)
       if rc2 < 0 then
         Poller.unstoreReq(poller(socket), req)
         cleanupFsReq(req)
         cb(Left(IOMapping.fromCode(ErrorCode(rc2))))
+        OpenFile.exit(file, poller(socket))
         None
       else
         socket.sendFileActive = true
-        // Cancellation cancels the queued sendfile; its callback fires UV_ECANCELED, which the
-        // completion maps to an error before the request is freed (clearing sendFileActive). Guard on
-        // sendFileActive: if the deliver already ran (freed the req, cleared the flag) this is a no-op,
-        // so the finaliser never uv_cancels a freed request (single-flight, so the flag pins this req).
-        Some(Routing.onOwner(poller(socket)):
-          if socket.sendFileActive then LibUV.uv_cancel(req): Unit)
+        Poller.cancelling(poller(socket), req, token, completion)
     end if
   end startSendFile
 
-  private def sendFileCompletion(socket: StreamSocketState, cb: Either[Throwable, Long] => Unit): RequestCompletion =
+  // The worker reads both descriptors until this runs: the file's count ends here, and a release of
+  // the socket meanwhile left its close to this completion.
+  private def sendFileCompletion(socket: StreamSocketState, file: OpenFile, cb: Either[Throwable, Long] => Unit): RequestCompletion =
+    def settle(outcome: Either[Throwable, Long]): Unit =
+      socket.sendFileActive = false
+      cb(outcome)
+      OpenFile.exit(file, poller(socket))
+      if socket.closeLeft then
+        socket.closeLeft = false
+        LiveHandle.closeLeft(socket.live)
     RequestCompletion(
       req =>
         val result = LibUV.uv_fs_get_result(req).toLong
-        socket.sendFileActive = false
         // A full send buffer surfaces as UV_EAGAIN; report it as 0 bytes sent (as tryWrite does),
         // matching the best-effort "bytes actually sent" contract.
-        if result >= 0L then cb(Right(result))
-        else if result.toInt == ErrorCode.EAGAIN.value then cb(Right(0L))
-        else cb(Left(IOMapping.fromCode(ErrorCode(result.toInt))))
+        settle(
+          if result >= 0L then Right(result)
+          else if result.toInt == ErrorCode.EAGAIN.value then Right(0L)
+          else Left(IOMapping.fromCode(ErrorCode(result.toInt)))
+        )
       ,
-      t =>
-        socket.sendFileActive = false
-        cb(Left(EmileError.IO.Unexpected(t)))
+      t => settle(Left(EmileError.IO.Unexpected(t)))
     )
+  end sendFileCompletion
 
   private val fsCb: LibUV.FSCB = (req: Ptr[Byte]) =>
     Poller.enterFinalReq(req)(cleanupFsReq(req)) {

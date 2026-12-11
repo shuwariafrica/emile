@@ -39,6 +39,17 @@ final class SockAddrSpec extends FunSuite:
     }
   }
 
+  // A zone that names no interface would otherwise leave as scope 0, by whatever interface the kernel picks.
+  test("a zone that names no interface is refused, and a zone of digits that names none is its index") {
+    val storage = stackalloc[Byte](SockAddr.storageSize)
+    SockAddr.write(SocketAddress(ipv6"fe80::1".withScopeId("emile-no-if0"), port"443"), storage) match
+      case Left(detail) => assert(detail.contains("names no interface"), detail)
+      case Right(()) => fail("a zone that names no interface was written")
+    assertEquals(SockAddr.check(SocketAddress(ipv6"fe80::1".withScopeId("emile-no-if0"), port"443")).isLeft, true)
+    val numbered = SocketAddress(ipv6"fe80::1".withScopeId("4242"), port"443")
+    assertEquals(SockAddr.write(numbered, stackalloc[Byte](SockAddr.storageSize)), Right(()))
+  }
+
   test("an IPv6 zone id survives a sockaddr round-trip") {
     val address = SocketAddress(ipv6"fe80::1".withScopeId("lo"), port"443")
     assertEquals(roundTrip(address), Some(address): Option[SocketAddress[IpAddress]])

@@ -13,17 +13,16 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package emile
+package emile.unsafe
 
-import scala.concurrent.duration.*
+// The raw window's crash restore: the catchable signals whose default action ends the process and that
+// nothing holds, each taken for the window by a handler that resets the terminal and ends the process as
+// the signal would have.
+private[emile] object TtyRestore:
 
-// Covers `Timer`: a delay completes, and an interval emits once per period.
-final class TimerSpec extends EmileSuite:
+  def install(): Int = ???
 
-  test("after completes") {
-    Timer.after(20.millis).absolve
-  }
+  def uninstall(): Unit = ???
 
-  test("interval emits once per period") {
-    Timer.interval(15.millis).take(3L).compile.count.absolve.assertEquals(3L)
-  }
+  // Whether the open window holds `signum`.
+  def taken(signum: Int): Boolean = ???

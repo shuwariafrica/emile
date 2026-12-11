@@ -35,6 +35,7 @@ import cats.effect.std.unsafe.BoundedQueue
 import fs2.Chunk
 import fs2.Stream
 import com.comcast.ip4s.IpAddress
+import com.comcast.ip4s.Ipv6Address
 import com.comcast.ip4s.SocketAddress
 
 import emile.unsafe.Buffers
@@ -45,6 +46,8 @@ import emile.unsafe.LiveHandle
 import emile.unsafe.Poller
 import emile.unsafe.Routing
 import emile.unsafe.SockAddr
+import emile.unsafe.ZoneRefusal
+import emile.unsafe.ZoneScope
 
 // The per-socket state: the live handle, whether the handle was initialised for batched (recvmmsg)
 // receive, the captured bind address, and the one shared receive buffer with its single-reader guard.
@@ -403,7 +406,7 @@ private[emile] object UDPSocketCore:
     val bufs = stackalloc[LibUV.Buf]()
     bufs._1 = payload.unsafePtr
     bufs._2 = payload.length.toCSize
-    Poller.storeReq(poller(state), req, new UDPSendState(cb, payload), cancellable = false)
+    Poller.storeReq(poller(state), req, new UDPSendState(cb, payload))
     val rc = LibUV.uv_udp_send(req, handle, bufs, 1.toUInt, sockaddr, udpSendCb)
     if rc < 0 then
       Poller.unstoreReq(poller(state), req)
@@ -534,15 +537,25 @@ private[emile] object UDPSocketCore:
     if rc != 0 then Left(IOMapping.fromCode(ErrorCode(rc)))
     else SockAddr.read(storage).toRight(EmileError.IO.Unexpected(new IllegalStateException("emile: unsupported UDP address family")))
 
+  // An IPv6 group's membership is set by interface index on the descriptor: libuv reads an IPv6
+  // interface only as text, and answers an index, or a name no interface has, as the kernel's choice.
+  // An IPv4 group keeps libuv's address text, which inet_pton reads whole.
   private[emile] def membership(
     state: UDPSocketState,
     group: IpAddress,
     interface: Option[IpAddress],
     action: Int
   ): Eff[EmileError.IO, Unit] =
-    texts(addressText("group", group), interfaceText(interface)) { (g, i) =>
-      onLive(state)(handle => resultOf(LibUV.uv_udp_set_membership(handle, g.unsafePtr, cOrNull(i), action)))
-    }
+    group match
+      case v6: Ipv6Address =>
+        interfaceIndex(interface).fold(
+          Eff.fail(_),
+          index => onDescriptor(state)(fd => resultOf(MulticastPlatform.membership(fd, v6.toBytes, index, action == LibUV.UV_JOIN_GROUP)))
+        )
+      case _ =>
+        texts(addressText("group", group), interfaceText(interface)) { (g, i) =>
+          onLive(state)(handle => resultOf(LibUV.uv_udp_set_membership(handle, g.unsafePtr, cOrNull(i), action)))
+        }
 
   private[emile] def sourceMembership(
     state: UDPSocketState,
@@ -551,15 +564,57 @@ private[emile] object UDPSocketCore:
     interface: Option[IpAddress],
     action: Int
   ): Eff[EmileError.IO, Unit] =
-    texts(addressText("group", group), interfaceText(interface)) { (g, i) =>
-      addressText("source", source).fold(
-        Eff.fail(_),
-        src => onLive(state)(handle => resultOf(LibUV.uv_udp_set_source_membership(handle, g.unsafePtr, cOrNull(i), src.unsafePtr, action)))
-      )
-    }
+    (group, source) match
+      case (g: Ipv6Address, s: Ipv6Address) =>
+        interfaceIndex(interface).fold(
+          Eff.fail(_),
+          index =>
+            onDescriptor(state)(fd =>
+              resultOf(MulticastPlatform.sourceMembership(fd, g.toBytes, s.toBytes, index, action == LibUV.UV_JOIN_GROUP))
+            )
+        )
+      case (_: Ipv6Address, _) => Eff.fail(EmileError.IO.InvalidArgument(s"the source $source is IPv4, and the group $group IPv6"))
+      case _ =>
+        texts(addressText("group", group), interfaceText(interface)) { (g, i) =>
+          addressText("source", source).fold(
+            Eff.fail(_),
+            src =>
+              onLive(state)(handle => resultOf(LibUV.uv_udp_set_source_membership(handle, g.unsafePtr, cOrNull(i), src.unsafePtr, action)))
+          )
+        }
 
-  private[emile] def addressCall(state: UDPSocketState, address: IpAddress)(call: (Ptr[Byte], CString) => CInt): Eff[EmileError.IO, Unit] =
-    addressText("interface", address).fold(Eff.fail(_), text => onLive(state)(handle => resultOf(call(handle, text.unsafePtr))))
+  // The sending interface: an IPv6 one by index, as a membership's is; an IPv4 one as libuv's text.
+  private[emile] def multicastInterface(state: UDPSocketState, interface: IpAddress): Eff[EmileError.IO, Unit] =
+    interface match
+      case v6: Ipv6Address =>
+        interfaceIndex(Some(v6)).fold(Eff.fail(_), index => onDescriptor(state)(fd => resultOf(MulticastPlatform.interface(fd, index))))
+      case _ =>
+        addressText("interface", interface).fold(
+          Eff.fail(_),
+          text => onLive(state)(handle => resultOf(LibUV.uv_udp_set_multicast_interface(handle, text.unsafePtr)))
+        )
+
+  // An IPv6 group's interface as an index: none for the kernel's choice, else the zone of an IPv6 address,
+  // through the one lookup every zone takes. A lookup that itself failed is the system's error.
+  private[emile] def interfaceIndex(interface: Option[IpAddress]): Either[EmileError.IO, Int] =
+    interface match
+      case None => Right(0)
+      case Some(v6: Ipv6Address) =>
+        v6.scopeId match
+          case None => Left(EmileError.IO.InvalidArgument(s"the interface $v6 names no interface: an IPv6 group's interface is its zone"))
+          case Some(zone) =>
+            ZoneScope.of(zone).left.map {
+              case ZoneRefusal.Failed(code) => EmileError.IO.System(code)
+              case refusal => EmileError.IO.InvalidArgument(ZoneScope.detail(zone, refusal))
+            }
+      case Some(other) => Left(EmileError.IO.InvalidArgument(s"the interface $other is IPv4, and an IPv6 group's interface is an IPv6 zone"))
+
+  private[emile] def onDescriptor(state: UDPSocketState)(f: Int => Either[EmileError.IO, Unit]): Eff[EmileError.IO, Unit] =
+    onLive(state) { handle =>
+      val fd = stackalloc[CInt]()
+      val rc = LibUV.uv_fileno(handle, fd)
+      if rc != 0 then Left(IOMapping.fromCode(ErrorCode(rc))) else f(!fd)
+    }
 
   private[emile] def onLive(state: UDPSocketState)(f: Ptr[Byte] => Either[EmileError.IO, Unit]): Eff[EmileError.IO, Unit] =
     Eff.lift(Routing.onOwner(poller(state))(LiveHandle.tryUse(state.live, closedIo)(f)))

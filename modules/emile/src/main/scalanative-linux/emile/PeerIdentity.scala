@@ -49,8 +49,9 @@ object PeerIdentity:
   // peer-identity FFI: struct reinterpretation for getsockopt's void* argument.
   // scalafix:off DisableSyntax
 
-  // struct ucred { pid_t pid; uid_t uid; gid_t gid; } - three 32-bit ints on Linux.
-  private type Ucred = CStruct3[CInt, CInt, CInt]
+  // struct ucred { pid_t pid; uid_t uid; gid_t gid; } - a signed pid and two unsigned ids, 32 bits each
+  // on Linux; an id at or above 2^31 (user-namespace ranges, the overflow id) reads as itself.
+  private type Ucred = CStruct3[CInt, CUnsignedInt, CUnsignedInt]
 
   private inline val ERange = 34
 
@@ -77,8 +78,8 @@ object PeerIdentity:
     val queryErrno = libcErrno.errno
     if queried < 0 && queryErrno != ERange then Left(ErrorCode(-queryErrno))
     else
-      val count = (!len).toInt / sizeof[CInt].toInt
-      val buffer = stackalloc[CInt](math.max(count, 1))
+      val count = (!len).toInt / sizeof[CUnsignedInt].toInt
+      val buffer = stackalloc[CUnsignedInt](math.max(count, 1))
       if posixSocket.getsockopt(fd, posixSocket.SOL_SOCKET, SocketOptions.SoPeerGroups, buffer.asInstanceOf[CVoidPtr], len) < 0 then
         Left(ErrorCode(-libcErrno.errno))
       else Right(List.tabulate(count)(i => Gid.trusted(buffer(i).toLong)))

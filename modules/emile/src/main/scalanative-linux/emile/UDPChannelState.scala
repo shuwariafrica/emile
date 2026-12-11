@@ -58,6 +58,7 @@ final private[emile] class UDPChannelState(
   val live: LiveHandle,
   val fd: Int,
   val family: Int,
+  val dualStack: Boolean,
   val caps: ChannelCaps,
   val localAddress: SocketAddress[IpAddress],
   val mmsgVec: Ptr[Byte],
@@ -77,6 +78,10 @@ private[emile] object UDPChannelCore:
   // coalesced buffer is one receive, up to the 64 KiB max) and its own control block for the
   // ECN / PKTINFO / GRO cmsgs.
   private[emile] inline val VLEN = 16
+
+  // recvmmsg calls per readiness: 32 datagrams, libuv's own bound for its UDP receive (udp.c, "Prevent
+  // loop starvation").
+  private inline val DrainCalls = 2
   private[emile] inline val PerMsgData = 65536
   private[emile] inline val PerMsgCtl = 256
   // Send control block per datagram: an ECN cmsg (24) + an IPv6 PKTINFO cmsg (40) + a GSO cmsg (24).
@@ -179,7 +184,8 @@ private[emile] object UDPChannelCore:
     // headers and control blocks are never lent and stay C memory. Never grown, so its address holds.
     val dataBuffer = Buffers.allocate(VLEN * PerMsgData)
     val data = Buffers.address(dataBuffer, VLEN * PerMsgData)
-    val state = new UDPChannelState(live, fd, family, caps, local, mmsgVec, iovs, names, ctls, dataBuffer, data)
+    val dualStack = family == UDPSys.AF_INET6 && getInt(fd, UDPSys.IPPROTO_IPV6, UDPSys.IPV6_V6ONLY).contains(0)
+    val state = new UDPChannelState(live, fd, family, dualStack, caps, local, mmsgVec, iovs, names, ctls, dataBuffer, data)
     initRecvVec(state)
     state
   end allocateState
@@ -331,14 +337,23 @@ private[emile] object UDPChannelCore:
     channel: UDPChannelState,
     f: (Slice[Read], Envelope) => Either[E, Unit]): Eff[EmileError.IO | E, Unit] =
     awaitReadable(channel)
-      .flatMap(_ => Eff.lift(Routing.onOwner(poller(channel))(drainReadable(channel, f))))
+      .flatMap(_ =>
+        Eff.lift(
+          Routing.onOwner(poller(channel))(
+            LiveHandle.tryUse[Either[EmileError.IO | E, Unit]](channel.live, closedIo)(_ => drainReadable(channel, f))
+          )
+        )
+      )
       .flatMap(_ => consumeLoop(channel, f))
 
-  // Drains every datagram currently available with one or more recvmmsg calls, delivering each
-  // (GRO-split) Inbound to f on the loop thread. Right = drained, re-arm; Left = stop with the error.
+  // Drains at most DrainCalls recvmmsg calls per readiness, delivering each (GRO-split) Inbound to f on
+  // the loop thread, then returns: a peer that keeps the queue full would otherwise hold the loop, and
+  // the level-triggered poll the next await re-arms fires again while datagrams remain. Right = drained,
+  // re-arm; Left = stop with the error.
   private[emile] def drainReadable[E <: Throwable](
     channel: UDPChannelState,
     f: (Slice[Read], Envelope) => Either[E, Unit]): Either[EmileError.IO | E, Unit] =
+    var calls = 0
     boundary:
       while true do
         resetRecvVec(channel)
@@ -354,8 +369,11 @@ private[emile] object UDPChannelCore:
               case Right(()) => ()
               case left => break(left)
             k += 1
-          if got < VLEN then break(Right(()))
+          calls += 1
+          if got < VLEN || calls == DrainCalls then break(Right(()))
+      end while
       Right(())
+  end drainReadable
 
   private[emile] def deliverMessage[E <: Throwable](
     channel: UDPChannelState,
@@ -483,13 +501,41 @@ private[emile] object UDPChannelCore:
       Stream.repeatEval(Eff.lift[EmileError.IO, Inbound](queue.take)).concurrently(Stream.eval(produce))
     }
 
-  // An address `SockAddr.write` would refuse, checked for the whole batch before any is sent.
-  private[emile] def refusedAddress(batch: Seq[Outbound]): Option[EmileError.IO] =
-    batch.iterator.map(out => SockAddr.check(out.to)).collectFirst { case Left(detail) => EmileError.IO.InvalidArgument(detail) }
+  // What the kernel could not send as asked, checked for the whole batch before any is sent: an address
+  // `SockAddr.write` would refuse, a source this socket cannot send from, or a GSO segment size the
+  // kernel would truncate or this channel cannot segment by.
+  private[emile] def refused(channel: UDPChannelState, batch: Seq[Outbound]): Option[EmileError.IO] =
+    batch.iterator.map(out => refusal(channel, out)).collectFirst { case Some(detail) => EmileError.IO.InvalidArgument(detail) }
+
+  private def refusal(channel: UDPChannelState, out: Outbound): Option[String] =
+    SockAddr
+      .check(out.to)
+      .left
+      .toOption
+      .orElse(out.source.flatMap(source => sourceRefusal(channel, source)))
+      .orElse(out.gsoSegment.flatMap(segment => segmentRefusal(channel, out.payload.length, segment)))
+
+  private def sourceRefusal(channel: UDPChannelState, source: IpAddress): Option[String] = source match
+    case _: Ipv4Address if channel.family == UDPSys.AF_INET || channel.dualStack => None
+    case _: Ipv6Address if channel.family == UDPSys.AF_INET6 => None
+    case _: Ipv4Address => Some(s"source $source is IPv4, and this IPv6 channel's socket is IPv6-only")
+    case _ => Some(s"source $source is IPv6, and this channel's socket is IPv4")
+
+  private def segmentRefusal(channel: UDPChannelState, length: Int, segment: Int): Option[String] =
+    if !channel.caps.gso then Some("gsoSegment is set, and this channel's kernel takes no UDP_SEGMENT")
+    else if segment < 1 || segment > MaxGsoSegment then Some(s"gsoSegment must be 1 to $MaxGsoSegment bytes, was $segment")
+    else
+      val segments = (length + segment - 1) / segment
+      if segments > channel.caps.maxGsoSegments then
+        Some(s"a $length-byte payload in $segment-byte segments is $segments segments; this channel sends at most ${channel.caps.maxGsoSegments}")
+      else None
+
+  // UDP_SEGMENT's size is a 16-bit field.
+  private inline val MaxGsoSegment = 65535
 
   private[emile] def sendBatchOf(channel: UDPChannelState, batch: Seq[Outbound]): Eff[EmileError.IO, Int] =
     if batch.isEmpty then Eff.succeed(0)
-    else refusedAddress(batch).fold(sendBatchChecked(channel, batch))(Eff.fail(_))
+    else refused(channel, batch).fold(sendBatchChecked(channel, batch))(Eff.fail(_))
 
   private[emile] def sendBatchChecked(channel: UDPChannelState, batch: Seq[Outbound]): Eff[EmileError.IO, Int] =
     Eff.lift(
@@ -518,7 +564,7 @@ private[emile] object UDPChannelCore:
             // Zero progress: the head could not be sent - surface its errno typed rather than spin.
             else Eff.fail(IOMapping.fromCode(ErrorCode(-err)))
           }
-    refusedAddress(batch).fold(go(batch))(Eff.fail(_))
+    refused(channel, batch).fold(go(batch))(Eff.fail(_))
   end sendAllOf
 
   // One sendmmsg over `batch`, building per-message address and ECN / source / GSO cmsgs; returns the
@@ -578,7 +624,11 @@ private[emile] object UDPChannelCore:
       case v6: Ipv6Address if family == UDPSys.AF_INET6 =>
         writePktinfoV6(ctl + off, v6.toBytes)
         off += cmsgSpace(20)
-      case _ => () // a source of the other family than the socket cannot be applied
+      case v4: Ipv4Address =>
+        // An IPv4 source on a dual-stack IPv6 socket, which sends it as its v4-mapped form.
+        writePktinfoV6(ctl + off, v4.toMappedV6.toBytes)
+        off += cmsgSpace(20)
+      case _ => () // an IPv6 source on an IPv4 socket, refused before the send
     }
     out.gsoSegment.foreach { seg =>
       writeCmsgU16(ctl + off, UDPSys.SOL_UDP, UDPSys.UDP_SEGMENT, seg)

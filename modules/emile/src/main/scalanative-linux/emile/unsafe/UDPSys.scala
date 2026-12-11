@@ -74,7 +74,9 @@ private[emile] object UDPSys:
   inline val IP_PMTUDISC_PROBE = 3
 
   // IPv6 equivalents (bits/in.h, linux/in6.h). IPV6_TCLASS is the traffic-class octet (ECN in its low
-  // two bits); IPV6_DONTFRAG sets DF; IPV6_MTU_DISCOVER takes the same IP_PMTUDISC_* modes.
+  // two bits); IPV6_DONTFRAG sets DF; IPV6_MTU_DISCOVER takes the same IP_PMTUDISC_* modes; IPV6_V6ONLY
+  // is 0 on a dual-stack socket, which also sends to and from IPv4 through v4-mapped addresses.
+  inline val IPV6_V6ONLY = 26
   inline val IPV6_MTU_DISCOVER = 23
   inline val IPV6_MTU = 24
   inline val IPV6_RECVPKTINFO = 49

@@ -3,9 +3,10 @@ import sbt.*
 import snx.sbt.SNXImports.*
 
 /** The codec libraries the emile-compress modules bind, each built from source with CMake at the
-  * release tag it is verified against and folded into the binding tests' link. A module's NIR
-  * descriptor names only the library; a consumer's build provisions it under that name with
-  * `NativeLibrary.inherited`, as the README's "Provisioning a codec's vendored C" shows.
+  * commit of the release it is verified against (a tag can be moved) and folded into the binding
+  * tests' link. A module's NIR descriptor names only the library; a consumer's build provisions it
+  * under that name with `NativeLibrary.inherited`, as the README's "Provisioning a codec's vendored
+  * C" shows.
   */
 object EmileCompressNative:
 
@@ -18,7 +19,7 @@ object EmileCompressNative:
     NativeLibrary(
       "z-ng",
       Vendored
-        .git("https://github.com/zlib-ng/zlib-ng.git", "2.3.3")
+        .git("https://github.com/zlib-ng/zlib-ng.git", "12731092979c6d07f42da27da673a9f6c7b13586") // 2.3.3
         .cmake()
         .configure { case Linux(arch, _) =>
           Seq(
@@ -32,11 +33,6 @@ object EmileCompressNative:
         }
     )
 
-  /** The brotli release emile-compress is verified against. */
-  val brotliTag: String = "v1.2.1"
-
-  private val brotliRepository: String = "https://github.com/google/brotli.git"
-
   /** brotli's encoder, decoder and the common library both use, linked together under the name
     * `brotli`. The tools are switched off because CMake's install runs every rule brotli has, and
     * the tools' rules fail when only the three libraries are built.
@@ -45,17 +41,12 @@ object EmileCompressNative:
     NativeLibrary(
       "brotli",
       Vendored
-        .git(brotliRepository, brotliTag)
+        .git("https://github.com/google/brotli.git", "db24a98aed38a16de78cc05ca15cdd8dc2a0d92d") // v1.2.1
         .cmake("brotlienc", "brotlidec", "brotlicommon")
         .configure { case Linux(arch, _) =>
           Seq("-DBROTLI_DISABLE_TESTS=ON", "-DBROTLI_BUILD_TOOLS=OFF", s"-DCMAKE_C_FLAGS=-march=${level(arch)}")
         }
     )
-
-  /** The zstd release emile-compress is verified against. */
-  val zstdTag: String = "v1.5.7"
-
-  private val zstdRepository: String = "https://github.com/facebook/zstd.git"
 
   /** zstd's static library, from the CMake project zstd keeps under `build/cmake`. Multithread
     * support, on by default there, is turned off: the archive then needs no pthread and compresses
@@ -66,7 +57,7 @@ object EmileCompressNative:
     NativeLibrary(
       "zstd",
       Vendored
-        .git(zstdRepository, zstdTag)
+        .git("https://github.com/facebook/zstd.git", "f8745da6ff1ad1e7bab384bd1f9d742439278e99") // v1.5.7
         .cmake("libzstd_static")
         .directory("build/cmake")
         .configure { case Linux(arch, _) =>

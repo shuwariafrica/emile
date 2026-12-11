@@ -68,16 +68,26 @@ private[emile] object LiveHandle:
   // rather than see its typed `EmileError.IO.AlreadyClosed`. `strand` runs only for the call that performs
   // the transition, so a second release does not complete a waiter twice.
   def closeOnOwner(live: LiveHandle)(strand: Ptr[Byte] => Unit): IO[Unit] =
+    closeOrLeave(live) { handle =>
+      strand(handle)
+      true
+    }
+
+  // As `closeOnOwner`, where `strand` answers whether the `uv_close` runs now. It answers false when
+  // a request in flight still uses the handle's descriptor, whose completion then closes it through
+  // `closeLeft`; the release returns at once.
+  def closeOrLeave(live: LiveHandle)(strand: Ptr[Byte] => Boolean): IO[Unit] =
     Routing
-      .onOwner(live.poller) {
-        val closing = markClosed(live)
-        if closing then strand(live.handle)
-        closing
-      }
+      .onOwner(live.poller)(markClosed(live) && strand(live.handle))
       .flatMap {
         case true => Routing.closeHandle(live.poller, live.handle)
         case false => IO.unit
       }
+
+  // The `uv_close` a release left to a request in flight, from that request's completion on the owner.
+  def closeLeft(live: LiveHandle): Unit =
+    Poller.clear(live.poller, live.handle)
+    LibUV.uv_close(live.handle, Routing.freeHandleCb)
 
   // Mark the handle closed on the owner thread, returning true only for the call that performs the
   // transition. For a handle whose close is driven directly (an abortive `uv_tcp_close_reset` rather than

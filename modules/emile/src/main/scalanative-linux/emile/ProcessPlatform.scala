@@ -257,9 +257,22 @@ private[emile] object ProcessPlatform:
     for
       file <- text("file", config.file)
       argv <- all("argument", config.file :: config.args)
-      envp <- all("environment entry", childEnvironment(config.envSetting).iterator.map((k, v) => s"$k=$v").toList)
+      environment <- named(childEnvironment(config.envSetting))
+      envp <- all("environment entry", environment.iterator.map((k, v) => s"$k=$v").toList)
       cwd <- config.cwdPath.fold[Either[EmileError.Spawn, Option[CText]]](Right(None))(p => text("working directory", p.toString).map(Some(_)))
     yield new Texts(file, argv, envp, cwd)
+
+  // An environment entry is NAME=value, and a child reads its name up to the first `=`: an empty name,
+  // or one holding `=`, would reach the child as another variable than the one the program named.
+  private def named(environment: Map[String, String]): Either[EmileError.Spawn, Map[String, String]] =
+    environment.keys
+      .collectFirst {
+        case "" => "an environment name is empty"
+        case name if name.contains('=') => s"the environment name \"${ResolverRule.shown(name)}\" holds '=', which ends a name"
+      }
+      .toLeft(environment)
+      .left
+      .map(EmileError.Spawn.InvalidArgument(_))
 
   // A piped slot: the parent's end and the child's, of one close-on-exec stream socketpair.
   final private class Pair(val parent: Int, val child: Int)
@@ -348,12 +361,26 @@ private[emile] object ProcessPlatform:
       r._8 = parentDeath
       r._9 = uid.toUInt
       r._10 = gid.toUInt
-      val ids = stackalloc[CStruct4[CInt, CInt, CInt, CInt]]()
+      val ids = stackalloc[CStruct5[CInt, CInt, CInt, CInt, CInt]]()
       val rc = ChildNative.emile_spawn(r.asInstanceOf[Ptr[Byte]], ids.asInstanceOf[Ptr[Byte]])
       // The texts are read by the child before the call returns; they stay reachable until here.
       val _ = (texts.file, texts.argv, texts.envp, texts.cwd)
-      if rc < 0 then Left(SpawnMapping.fromCode(ErrorCode(rc))) else Right(new Ids(ids._1, ids._2, ids._3, ids._4))
+      if rc < 0 then Left(spawnFailure(ids._5, ErrorCode(rc))) else Right(new Ids(ids._1, ids._2, ids._3, ids._4))
     }
+
+  // emile_child.h's EMILE_STEP_*: a step before the program is a Setup failure; the program's own
+  // failure keeps the executable's cases.
+  private def spawnFailure(step: Int, code: ErrorCode): EmileError.Spawn = step match
+    case 1 => EmileError.Spawn.Setup(SpawnStep.Create, code)
+    case 2 => EmileError.Spawn.Setup(SpawnStep.Session, code)
+    case 3 => EmileError.Spawn.Setup(SpawnStep.Group, code)
+    case 4 => EmileError.Spawn.Setup(SpawnStep.Anchor, code)
+    case 5 => EmileError.Spawn.Setup(SpawnStep.Descriptors, code)
+    case 6 => EmileError.Spawn.Setup(SpawnStep.WorkingDirectory, code)
+    case 7 => EmileError.Spawn.Setup(SpawnStep.Credentials, code)
+    case 8 => EmileError.Spawn.Setup(SpawnStep.ParentDeath, code)
+    case 9 => EmileError.Spawn.Setup(SpawnStep.SignalMask, code)
+    case _ => SpawnMapping.fromCode(code)
 
   private def cTexts(ts: Array[CText])(using Zone): Ptr[CString] =
     val arr = alloc[CString](ts.length + 1)

@@ -193,7 +193,7 @@ private[emile] object StreamTransport:
     if req == null then
       LibUV.uv_close(handle, freeHandleCb)
       throw new OutOfMemoryError("emile: uv_connect_t allocation failed")
-    Poller.storeReq(poller, req, connectCompletion(transport, cb, poller, handle), cancellable = false)
+    Poller.storeReq(poller, req, connectCompletion(transport, cb, poller, handle))
     val connectRc = transport.startConnect(req, handle, address)
     if connectRc != 0 then
       Poller.unstoreReq(poller, req)

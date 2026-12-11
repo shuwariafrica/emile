@@ -29,3 +29,10 @@ private[emile] object Signals:
 
   // Name or number, in whichever spellings this platform knows.
   given signalNumber: ValueCodec.Aux[SignalNumber, ValueCodec.Invalid] = ???
+
+// The range of the platform's signal numbering, as compile-time constants: the numbers no handler is
+// ever given, and the highest number.
+private[emile] object SignalRange:
+  inline val Kill = 0
+  inline val Stop = 0
+  inline val Max = 0

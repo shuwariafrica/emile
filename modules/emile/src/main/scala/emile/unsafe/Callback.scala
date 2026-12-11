@@ -19,6 +19,7 @@ import scala.scalanative.unsafe.*
 import scala.util.control.NonFatal
 
 import boilerplate.Callbacks
+import cats.effect.IO
 
 // One operation's state, which a libuv callback finds through the token in its handle's or
 // request's data slot. `fault` fails that operation with its domain's typed Unexpected when the
@@ -67,12 +68,45 @@ private[emile] object Poller:
     poller.callbacks.release(Callbacks.Token.of(LibUV.uv_handle_get_data(handle))): Unit
     LibUV.uv_handle_set_data(handle, null) // scalafix:ok DisableSyntax.null
 
-  // Registers `holder` with `poller` for `req`. A request libuv can cancel - filesystem, name
-  // resolution, random, threadpool work - is also recorded, so the poller's close can cancel it;
-  // a write, connect, shutdown or datagram send is completed by its handle's close instead.
-  def storeReq(poller: LibUVPoller, req: Ptr[Byte], holder: Callback, cancellable: Boolean): Unit =
+  // Registers `holder` with `poller` for a write, connect, shutdown or datagram send, which its
+  // handle's close completes.
+  def storeReq(poller: LibUVPoller, req: Ptr[Byte], holder: Callback): Unit =
     LibUV.uv_req_set_data(req, poller.callbacks.store(holder).toPtr)
-    if cancellable then poller.outstandingReqs.put(req.toLong, req): Unit
+
+  // Registers `holder` with `poller` for threadpool work - filesystem, name resolution, random - and
+  // records the request for the poller's close to cancel. The token is what `cancelWork` checks.
+  def storeWork(poller: LibUVPoller, req: Ptr[Byte], holder: Callback): Callbacks.Token =
+    val token = poller.callbacks.store(holder)
+    LibUV.uv_req_set_data(req, token.toPtr)
+    poller.outstandingReqs.put(req.toLong, req): Unit
+    token
+
+  // A threadpool request's cancel, on the owner: `uv_cancel` only while `token` still names `holder`.
+  // The final callback releases the token before the request is freed, and a token carries its slot's
+  // generation, so a cancel that reaches the loop after the completion touches neither the freed
+  // request nor the next one the allocator placed at its address.
+  def cancelWork(poller: LibUVPoller, req: Ptr[Byte], token: Callbacks.Token, holder: Callback): Unit =
+    if poller.callbacks.fold(token)(false)(_ eq holder) then LibUV.uv_cancel(req): Unit
+
+  // The finaliser of a threadpool request whose effect ends at once on cancel.
+  def cancelling(poller: LibUVPoller, req: Ptr[Byte], token: Callbacks.Token, holder: Callback): Option[IO[Unit]] =
+    Some(Routing.onOwner(poller)(cancelWork(poller, req, token, holder)))
+
+  // The finaliser of a threadpool request over memory the caller lent: it cancels as `cancelling`
+  // does, then ends once `finish` has run, since a request a worker has begun runs to its end.
+  def cancellingAfter(
+    poller: LibUVPoller,
+    req: Ptr[Byte],
+    token: Callbacks.Token,
+    holder: Callback,
+    finish: Finish
+  ): Option[IO[Unit]] =
+    Some(IO.async[Unit] { k =>
+      Routing.onOwner(poller):
+        cancelWork(poller, req, token, holder)
+        finish.after(() => k(Right(())))
+        None
+    })
 
   // Undoes `storeReq` for a request libuv refused to start, whose callback will never run.
   def unstoreReq(poller: LibUVPoller, req: Ptr[Byte]): Unit =

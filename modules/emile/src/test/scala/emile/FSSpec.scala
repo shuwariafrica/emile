@@ -63,16 +63,26 @@ final class FSSpec extends EmileSuite:
           assert(!existsMissing, "missing file reported present"))
   }
 
-  test("setTimes sets explicit access and modification times") {
+  test("setTimes sets each time to the nanosecond, and Now and Omit each apply to either time") {
+    val access = FileTime(1_500_000L, 123456789L)
+    val modify = FileTime(2_500_000L, 999999999L)
     tempDir.use: dir =>
       val path = dir.resolve("times.txt")
-      IO.blocking(Files.write(path, "t".getBytes("UTF-8")): Unit) *>
-        FS.setTimes(path, SetTime.At(FileTime(1_500_000L, 0L)), SetTime.At(FileTime(2_500_000L, 0L))).absolve *>
-        FS.stat(path)
-          .absolve
-          .map: status =>
-            assertEquals(status.lastAccess.seconds, 1_500_000L)
-            assertEquals(status.lastModified.seconds, 2_500_000L)
+      for
+        _ <- IO.blocking(Files.write(path, "t".getBytes("UTF-8")): Unit)
+        _ <- FS.setTimes(path, SetTime.At(access), SetTime.At(modify)).absolve
+        exact <- FS.stat(path).absolve
+        _ <- FS.setTimes(path, SetTime.Now, SetTime.Omit).absolve
+        accessNow <- FS.stat(path).absolve
+        _ <- FS.setTimes(path, SetTime.Omit, SetTime.Now).absolve
+        modifyNow <- FS.stat(path).absolve
+      yield
+        assertEquals(exact.lastAccess, access)
+        assertEquals(exact.lastModified, modify)
+        assert(accessNow.lastAccess.seconds > access.seconds, "Now did not set the access time")
+        assertEquals(accessNow.lastModified, modify, "Omit changed the modification time")
+        assertEquals(modifyNow.lastAccess, accessNow.lastAccess, "Omit changed the access time")
+        assert(modifyNow.lastModified.seconds > modify.seconds, "Now did not set the modification time")
   }
 
   test("rename moves a file and unlink removes it") {

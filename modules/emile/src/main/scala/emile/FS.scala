@@ -27,15 +27,19 @@ import scala.scalanative.unsafe.sizeof
 import scala.scalanative.unsigned.*
 
 import boilerplate.CText
+import boilerplate.Callbacks
 import boilerplate.EnumSet
 import boilerplate.effect.Eff
 import boilerplate.effect.EffResource
+import boilerplate.nullable.*
 import boilerplate.stream.EffStream
 import cats.effect.IO
+import cats.effect.Poll
 import cats.effect.std.unsafe.UnboundedQueue
 import fs2.Stream
 
 import emile.unsafe.Callback
+import emile.unsafe.HandOver
 import emile.unsafe.LibUV
 import emile.unsafe.LibUVPoller
 import emile.unsafe.Poller
@@ -96,7 +100,10 @@ end FSState
   */
 opaque type FS = FSState
 
-/** Watch construction, the change streams, and equality for [[FS]]. */
+/** Watch construction, the change streams, and equality for [[FS]], and the path operations. A path
+  * operation runs on libuv's worker threadpool, and one cancelled after a worker has begun it runs
+  * to its end: a cancelled `rename`, `unlink`, `mkdir` or `chmod` may have taken effect.
+  */
 object FS:
 
   export FSPlatform.*
@@ -198,13 +205,12 @@ object FS:
   /** Whether `path` exists - the [[access]] existence check. */
   def exists(path: Path): Eff[EmileError.IO, Boolean] = access(path, FileAccess.Exists)
 
-  /** Sets the access and modification times of `path` via `utime`; each [[SetTime]] is set
-    * explicitly, to now, or left unchanged independently.
+  /** Sets the access and modification times of `path`, each to the nanosecond, so [[stat]] reads
+    * back the time set; each [[SetTime]] is set explicitly, to now, or left unchanged
+    * independently. What a filesystem keeps of a time is its own (FAT keeps two seconds).
     */
   def setTimes(path: Path, atime: SetTime, mtime: SetTime): Eff[EmileError.IO, Unit] =
-    pathOp(unitResult)(path)((poller, req, text) =>
-      LibUV.uv_fs_utime(poller.loop, req, text, SetTime.toDouble(atime), SetTime.toDouble(mtime), fsDeliveryCb)
-    )
+    CTexts.path(path).fold(Eff.fail(_), text => FSPlatform.setTimesOf(LibUVPollingSystem.currentPoller, Left(text), atime, mtime))
 
   /** Removes the file or symbolic link `path` (`unlink`); a directory fails with
     * [[EmileError.IO.IsADirectory]] - use [[rmdir]].
@@ -264,7 +270,9 @@ object FS:
     withText("template", template): text =>
       Eff.attempt(
         LibUVPollingSystem.currentPoller.flatMap(poller =>
-          fsRequest(poller, text)(req => LibUV.uv_fs_mkdtemp(poller.loop, req, text.unsafePtr, fsDeliveryCb))(pathAtResult)
+          handOver(poller, text)(req => LibUV.uv_fs_mkdtemp(poller.loop, req, text.unsafePtr, fsDeliveryCb))(pathAtResult)(
+            removeOrphan(poller, _)
+          )
         ),
         EmileError.IO.Unexpected(_)
       )
@@ -274,13 +282,11 @@ object FS:
     * closed on release; the file itself persists, for the caller to move into place or delete.
     */
   def tempFile(template: String): EffResource[EmileError.IO, TempFile] =
-    EffResource.make[EmileError.IO, TempFile](acquireTempFile(template))(temp => OpenFile.close(temp.file))
+    EffResource.makeFull[EmileError.IO, TempFile](poll => acquireTempFile(poll, template))(temp => OpenFile.close(temp.file))
 
   // FFI for the path operations: request alloc / cleanup null-checks, req->ptr reinterpretation, and
   // the caller-owned dirents block for the readdir protocol.
   // scalafix:off DisableSyntax
-
-  private val noBuffer: Any = new Object
 
   // The permission a one-argument mkdir uses (0777 octal), before the process umask is applied.
   private inline val DefaultDirPermissions = 0x1ff
@@ -328,24 +334,36 @@ object FS:
 
   // Submit an fs op on `poller`'s loop and deliver its typed result. `submit(req)` issues the uv_fs_*
   // call; `interpret(req)` reads the outcome from the completed request, before the cleanup that frees
-  // it. `keepAlive` is held reachable until the callback fires. Cancellation cancels a still-queued op;
-  // its callback then delivers UV_ECANCELED and the request is reclaimed like any other.
+  // it. `keepAlive` is held reachable until the callback fires. A cancelled request a worker has begun
+  // runs to its end; the effect ends at once.
   private def fsRequest[A](poller: LibUVPoller, keepAlive: Any)(submit: Ptr[Byte] => Int)(
     interpret: Ptr[Byte] => Either[EmileError.IO, A]): IO[A] =
     IO.async[A]: cb =>
       Routing.onOwner(poller):
         val req = allocRequest()
-        Poller.storeReq(
-          poller,
-          req,
-          RequestCompletion(r => cb(interpret(r)), t => cb(Left(EmileError.IO.Unexpected(t))), keepAlive),
-          cancellable = true
-        )
+        val completion = RequestCompletion(r => cb(interpret(r)), t => cb(Left(EmileError.IO.Unexpected(t))), keepAlive)
+        val token = Poller.storeWork(poller, req, completion)
         val rc = submit(req)
         if rc < 0 then
           failRequest(poller, req, cb, rc)
           None
-        else Some(Routing.onOwner(poller)(LibUV.uv_cancel(req): Unit))
+        else Poller.cancelling(poller, req, token, completion)
+
+  // As fsRequest, for a request whose result holds something: the result is handed to the fibre once,
+  // or `discard`ed by whichever of the completion and the cancel finds the fibre gone.
+  private def handOver[A](poller: LibUVPoller, keepAlive: Any)(submit: Ptr[Byte] => Int)(interpret: Ptr[Byte] => Either[EmileError.IO, A])(
+    discard: A => Unit): IO[A] =
+    IO.async[A]: cb =>
+      Routing.onOwner(poller):
+        val req = allocRequest()
+        val cell = HandOver[A](cb, discard)
+        val completion = RequestCompletion(r => cell.completed(interpret(r)), t => cb(Left(EmileError.IO.Unexpected(t))), keepAlive)
+        val token = Poller.storeWork(poller, req, completion)
+        val rc = submit(req)
+        if rc < 0 then
+          failRequest(poller, req, cb, rc)
+          None
+        else Some(Routing.onOwner(poller)(cell.cancelled(Poller.cancelWork(poller, req, token, completion))))
 
   // Every filesystem request's callback: its completion reads the result, and the request is then
   // cleaned up and freed exactly once.
@@ -383,15 +401,24 @@ object FS:
     val result = LibUV.uv_fs_get_result(req).toInt
     if result < 0 then Left(IOMapping.fromCode(ErrorCode(result))) else Right(Path.of(fromCString(LibUV.uv_fs_get_path(req))))
 
-  private def acquireTempFile(template: String): Eff[EmileError.IO, TempFile] =
+  // poll wraps only the mkstemp's async, and nothing but error handling stands between it and the
+  // resource, so a file the fibre never receives is closed and unlinked by the hand-over.
+  private def acquireTempFile(poll: Poll[IO], template: String): Eff[EmileError.IO, TempFile] =
     withText("template", template): text =>
-      Eff.attempt(
-        LibUVPollingSystem.currentPoller.flatMap(poller =>
-          fsRequest(poller, text)(req => LibUV.uv_fs_mkstemp(poller.loop, req, text.unsafePtr, fsDeliveryCb))(req =>
-            mkstempResult(poller, req)
-          )
-        ),
-        EmileError.IO.Unexpected(_)
+      LibUVPollingSystem.currentPoller.flatMap(poller =>
+        poll(
+          Eff
+            .attempt(
+              handOver(poller, text)(req => LibUV.uv_fs_mkstemp(poller.loop, req, text.unsafePtr, fsDeliveryCb))(req =>
+                mkstempResult(poller, req)
+              ) { temp =>
+                OpenFile.closeOrphan(poller, OpenFile.descriptor(temp.file))
+                unlinkOrphan(poller, temp.path)
+              },
+              EmileError.IO.Unexpected(_)
+            )
+            .absolve
+        )
       )
 
   // mkstemp: fd at req->result, path at req->path - both read before the cleanup that frees the path.
@@ -401,27 +428,42 @@ object FS:
     else Right(TempFile(Path.of(fromCString(LibUV.uv_fs_get_path(req))), OpenFile.fromDescriptor(poller, result)))
 
   // The streaming-list state: the loop, the opendir'd uv_dir_t (C-owned, freed by closedir), and the
-  // caller-owned dirents block reused across batches (freed after closedir).
-  final private class DirState(val poller: LibUVPoller, val dir: Ptr[Byte], val dirents: Ptr[LibUV.Dirent])
+  // caller-owned dirents block reused across batches (freed after closedir). A readdir writes the
+  // block and the handle until its completion, cancelled or not, so the release's closedir waits for
+  // it, and a readdir issued meanwhile starts from it. Owner-confined: the directory's requests all
+  // run on its loop.
+  final private class DirState(val poller: LibUVPoller, val dir: Ptr[Byte], val dirents: Ptr[LibUV.Dirent]):
+    var reading: Boolean = false // scalafix:ok DisableSyntax.var
+    var released: Boolean = false // scalafix:ok DisableSyntax.var
+    // A readdir waiting for a cancelled one's completion.
+    var next: DirRead | Null = null // scalafix:ok DisableSyntax.var, DisableSyntax.null
 
+  // poll wraps only the opendir's async, and nothing but error handling stands between it and the
+  // resource, so a handle the fibre never receives is closed by the hand-over.
   private def listResource(path: Path): EffResource[EmileError.IO, DirState] =
-    EffResource.make[EmileError.IO, DirState](openDir(path))(closeDir)
+    EffResource.makeFull[EmileError.IO, DirState](poll => openDir(poll, path))(closeDir)
 
-  private def openDir(path: Path): Eff[EmileError.IO, DirState] =
+  private def openDir(poll: Poll[IO], path: Path): Eff[EmileError.IO, DirState] =
     CTexts.path(path) match
       case Left(refused) => Eff.fail(refused)
       case Right(text) =>
-        Eff.attempt(
-          LibUVPollingSystem.currentPoller.flatMap { poller =>
-            IO(allocDirents()).flatMap { dirents =>
-              fsRequest(poller, text)(req => LibUV.uv_fs_opendir(poller.loop, req, text.unsafePtr, fsDeliveryCb))(openDirResult)
-                .map(dir => new DirState(poller, dir, dirents))
-                // opendir failed: free the dirents block, then re-raise (no dir to close).
-                .onError(_ => IO(stdlib.free(dirents)))
-            }
-          },
-          EmileError.IO.Unexpected(_)
-        )
+        LibUVPollingSystem.currentPoller.flatMap { poller =>
+          IO(allocDirents()).flatMap { dirents =>
+            poll(
+              Eff
+                .attempt(
+                  handOver(poller, text)(req => LibUV.uv_fs_opendir(poller.loop, req, text.unsafePtr, fsDeliveryCb))(openDirResult)(
+                    closedirOrphan(poller, _)
+                  ),
+                  EmileError.IO.Unexpected(_)
+                )
+                .absolve
+            ).map(dir => new DirState(poller, dir, dirents))
+              // No opendir: the block was never lent to libuv.
+              .onError(_ => IO(stdlib.free(dirents)))
+              .onCancel(IO(stdlib.free(dirents)))
+          }
+        }
 
   // opendir delivers the uv_dir_t at req->ptr, which the cleanup deliberately does NOT free (closedir
   // does), so it survives past the request.
@@ -434,14 +476,63 @@ object FS:
   // the following cleanup frees them.
   private def readBatch(state: DirState): Eff[EmileError.IO, Option[List[DirEntry]]] =
     Eff.attempt(
-      fsRequest(state.poller, noBuffer) { req =>
-        val dir = state.dir.asInstanceOf[Ptr[LibUV.Dir]]
-        dir._1 = state.dirents
-        dir._2 = ListBatchSize.toCSize
-        LibUV.uv_fs_readdir(state.poller.loop, req, state.dir, fsDeliveryCb)
-      }(req => readBatchResult(state, req)),
+      IO.async[Option[List[DirEntry]]]: cb =>
+        Routing.onOwner(state.poller):
+          if state.released then
+            cb(Left(EmileError.IO.AlreadyClosed))
+            None
+          else
+            val read = new DirRead(state, cb)
+            if state.reading then state.next = read else read.start()
+            Some(Routing.onOwner(state.poller)(read.cancel()))
+      ,
       EmileError.IO.Unexpected(_)
     )
+
+  // One readdir into the directory's block. Owner-confined, as its DirState is.
+  final private class DirRead(state: DirState, cb: Either[Throwable, Option[List[DirEntry]]] => Unit):
+    private var request: Ptr[Byte] | Null = null // scalafix:ok DisableSyntax.var, DisableSyntax.null
+    private var token: Callbacks.Token = Callbacks.Token.of(null) // scalafix:ok DisableSyntax.var, DisableSyntax.null
+    private val completion = RequestCompletion(
+      req =>
+        val outcome = readBatchResult(state, req)
+        cb(outcome)
+        readDone(state)
+      ,
+      t =>
+        cb(Left(EmileError.IO.Unexpected(t)))
+        readDone(state)
+    )
+
+    def start(): Unit =
+      val req = allocRequest()
+      val dir = state.dir.asInstanceOf[Ptr[LibUV.Dir]]
+      dir._1 = state.dirents
+      dir._2 = ListBatchSize.toCSize
+      token = Poller.storeWork(state.poller, req, completion)
+      val rc = LibUV.uv_fs_readdir(state.poller.loop, req, state.dir, fsDeliveryCb)
+      if rc < 0 then failRequest(state.poller, req, cb, rc)
+      else
+        request = req
+        state.reading = true
+
+    // A waiting readdir the release found.
+    def refuse(): Unit = cb(Left(EmileError.IO.AlreadyClosed))
+
+    // A waiting readdir leaves the queue; a started one is cancelled while it is in flight.
+    def cancel(): Unit =
+      if state.next.fold(false)(_ eq this) then state.next = null
+      else request.fold(())(req => Poller.cancelWork(state.poller, req, token, completion))
+  end DirRead
+
+  // A readdir's completion, after its result: the released handle's closedir, or the waiting readdir.
+  private def readDone(state: DirState): Unit =
+    state.reading = false
+    if state.released then closedir(state.poller, state.dir, state.dirents)(())
+    else
+      state.next.fold(()): waiting =>
+        state.next = null
+        waiting.start()
 
   private def readBatchResult(state: DirState, req: Ptr[Byte]): Either[EmileError.IO, Option[List[DirEntry]]] =
     val result = LibUV.uv_fs_get_result(req).toInt
@@ -455,26 +546,54 @@ object FS:
       DirEntry(fromCString(entry._1), DirEntry.kindOf(entry._2))
     }.toList
 
+  // The release: every later readdir is refused, a waiting one answered AlreadyClosed. closedir frees
+  // the uv_dir_t, and runs now where no readdir is in flight, the release waiting for it; else from
+  // that readdir's completion. Any failure counts as released (nothing left to retry), as a file's
+  // close does.
   private def closeDir(state: DirState): IO[Unit] =
-    closeDirIO(state).flatMap(_ => IO(stdlib.free(state.dirents)))
-
-  // closedir frees the uv_dir_t; treat any failure as released (nothing left to retry), as file close does.
-  private def closeDirIO(state: DirState): IO[Unit] =
     IO.async[Unit]: cb =>
       Routing.onOwner(state.poller):
-        val req = allocRequest()
-        Poller.storeReq(
-          state.poller,
-          req,
-          RequestCompletion(_ => cb(Right(())), t => cb(Left(EmileError.IO.Unexpected(t)))),
-          cancellable = true
-        )
-        val rc = LibUV.uv_fs_closedir(state.poller.loop, req, state.dir, fsDeliveryCb)
-        if rc < 0 then
-          Poller.unstoreReq(state.poller, req)
-          cleanupRequest(req)
-          cb(Right(()))
+        state.released = true
+        state.next.fold(()): waiting =>
+          state.next = null
+          waiting.refuse()
+        if state.reading then cb(Right(()))
+        else closedir(state.poller, state.dir, state.dirents)(cb(Right(())))
         None
+
+  // closedir as a threadpool request, the dirents block freed from its completion.
+  private def closedir(poller: LibUVPoller, dir: Ptr[Byte], dirents: Ptr[LibUV.Dirent])(done: => Unit): Unit =
+    val req = allocRequest()
+    val finished = () =>
+      stdlib.free(dirents)
+      done
+    Poller.storeWork(poller, req, RequestCompletion(_ => finished(), _ => finished())): Unit
+    if LibUV.uv_fs_closedir(poller.loop, req, dir, fsDeliveryCb) < 0 then
+      Poller.unstoreReq(poller, req)
+      cleanupRequest(req)
+      finished()
+
+  // The closedir of a handle opened for a fibre that was gone, which no fibre awaits.
+  private def closedirOrphan(poller: LibUVPoller, dir: Ptr[Byte]): Unit =
+    val req = allocRequest()
+    if LibUV.uv_fs_closedir(poller.loop, req, dir, orphanCb) < 0 then cleanupRequest(req)
+
+  // The unlink and rmdir no fibre awaits, of a file or directory made for a fibre that was gone, as
+  // threadpool requests; libuv copies the path at submission.
+  private def unlinkOrphan(poller: LibUVPoller, path: Path): Unit =
+    orphanPath(path)((req, text) => LibUV.uv_fs_unlink(poller.loop, req, text, orphanCb))
+
+  private def removeOrphan(poller: LibUVPoller, path: Path): Unit =
+    orphanPath(path)((req, text) => LibUV.uv_fs_rmdir(poller.loop, req, text, orphanCb))
+
+  private def orphanPath(path: Path)(submit: (Ptr[Byte], CString) => Int): Unit =
+    CTexts
+      .path(path)
+      .foreach: text =>
+        val req = allocRequest()
+        if submit(req, text.unsafePtr) < 0 then cleanupRequest(req)
+
+  private val orphanCb: LibUV.FSCB = (req: Ptr[Byte]) => cleanupRequest(req)
 
   private def allocDirents(): Ptr[LibUV.Dirent] =
     val block = stdlib.calloc(ListBatchSize.toCSize, sizeof[LibUV.Dirent])

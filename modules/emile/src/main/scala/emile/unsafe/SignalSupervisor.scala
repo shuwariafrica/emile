@@ -102,6 +102,7 @@ final private[emile] class SignalSupervisor:
       throw new OutOfMemoryError("emile: sigaction allocation failed")
     val st = new SignalState(handle, saved)
     Poller.store(supervisorPoller, handle, st)
+    supervisorPoller.quiesceAtClose(handle, () => stdlib.free(saved))
     st
 
   private def startSignal(signum: SignalNumber, st: SignalState): Unit =
@@ -128,8 +129,8 @@ private[emile] object SignalSupervisor:
 
   // Per-signum state, touched only on the supervisor loop thread, so its buffer and flag need no
   // synchronisation. The handle and saved-disposition buffer are allocated once and reused across
-  // start/stop cycles; the handle is reclaimed by LibUVPoller.close()'s uv_walk sweep, the small
-  // disposition buffer only at runtime exit.
+  // start/stop cycles; the handle is reclaimed by LibUVPoller.close()'s uv_walk sweep, and the
+  // disposition buffer by a close hook the same close runs first.
   final private class SignalState(val handle: Ptr[Byte], val saved: Ptr[Byte]) extends Callback:
     val subscribers: mutable.ListBuffer[UnboundedQueue[IO, Unit]] = mutable.ListBuffer.empty
     var installed: Boolean = false // scalafix:ok DisableSyntax.var

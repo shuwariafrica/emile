@@ -2,6 +2,8 @@
 
 Scala Native async I/O, built on libuv, integrated with cats-effect.
 
+> **Status:** pre-release and under active development. The API is not yet stable.
+
 ```scala
 import boilerplate.effect.Eff
 import com.comcast.ip4s.*
@@ -18,9 +20,10 @@ object EchoServer extends EmileIOApp.Simple:
 ```
 
 Émile is the Scala Native event-loop integration cats-effect always wanted: one libuv `uv_loop_t` per work-stealing
-worker, plugged into cats-effect's `PollingSystem` hook. Every TCP, IPC, DNS, timer, signal, file, filesystem-watch,
-fd-poll, and terminal operation runs on the loop thread that owns its handle - the worker the resource was acquired on -
-with no `Future`/`Promise` indirection and no separate executor.
+worker, plugged into cats-effect's `PollingSystem` hook. Every TCP, IPC, UDP, signal, filesystem-watch, fd-poll, and
+terminal operation runs on the loop thread that owns its handle - the worker the resource was acquired on - with no
+`Future`/`Promise` indirection and no separate executor; DNS and file work runs on libuv's threadpool and completes on
+that loop.
 
 It is **Native-first**: the public API is shaped for the Scala Native representation; the typed-error channel is
 `boilerplate.effect.Eff[+E <: Throwable, +A]`, and each supported target publishes its own compiled artefact, so a
@@ -340,9 +343,8 @@ and pools against these rather than an assumption. Each is an infallible read.
 
 ### Timer
 
-`Timer.after(delay)` is a cancelable `IO.sleep` driven by cats-effect's per-worker `TimerHeap`; `LibUVPollingSystem`
-arms a `uv_timer_t` to bound each loop iteration's wait, so sleeps fire on time. `Timer.interval(period)` is a
-`fs2.Stream.fixedRate`.
+`Timer.after(delay)` is a cancelable `IO.sleep` driven by cats-effect's per-worker `TimerHeap`; a worker's loop waits no
+longer than its next timer is due, so sleeps fire on time. `Timer.interval(period)` is a `fs2.Stream.fixedRate`.
 
 ### Signal
 
@@ -616,21 +618,26 @@ builders fill in the rest:
 
 `p.status` awaits the child's `ExitStatus` - `Exited(code)`, `Signaled(signal)`, `Discarded` or `Released`;
 `p.tryStatus` polls it without blocking. The child is reaped as its status is read, at its exit, and its status is
-read through its pidfd, so it is reported whatever this process does with `SIGCHLD`. `Discarded` is a child whose
+read through its pidfd, so from Linux 6.15 it is reported whatever this process does with `SIGCHLD`. `Discarded` is a child whose
 status this process's own disposition (`SIGCHLD` ignored, `SA_NOCLDWAIT`) or another wait took first, on a kernel
 before 6.15, which keeps no record of it. `Released` is a child the `Process` was released before its exit was
 recorded (it outlived `Term`'s grace): emile reaps it when it ends, and its status reaches no one. Stream end and process exit have **no guaranteed order**, so await each independently rather
 than treating one as implying the other. `p.pid` is a `Pid`. Spawn failure is synchronous and typed `EmileError.Spawn` -
 `NotFound` for an unresolvable executable, `PermissionDenied` for a non-executable one, and `System(ENOEXEC)` for a
-file the kernel cannot execute, which is not run through `/bin/sh`. A file, argument, environment entry or working
+file the kernel cannot execute, which is not run through `/bin/sh`. A step of the child's creation before its program
+fails as `Setup(step, code)`, naming it: a working directory that does not exist is `Setup(WorkingDirectory, ENOENT)`,
+not a missing program. A file, argument, environment entry or working
 directory holding U+0000 or an unpaired surrogate is refused as `InvalidArgument`. Every child is created with its
 `LISTEN_*` activation variables removed from what it inherits (see [Service manager integration](#service-manager-integration)).
 
 Bringing a child down splits by what is real on every platform. `p.kill` is unconditional, immediate termination - a
 child cannot decline it - and is `SIGKILL` here; under `ProcessGroup.Own` it reaches the child's whole group.
 `p.signal(signum)` sends any signal to the child and `p.signalGroup(signum)` to its group, which only a platform with
-real signals can offer. Each names the child by its pidfd, so none can reach a process that has since taken its pid;
-against a child already reaped each is `EmileError.IO.AlreadyClosed`.
+real signals can offer. Each names the child by its pidfd, so none can reach a process that has since taken its pid.
+`p.signal` against a child already reaped is `EmileError.IO.AlreadyClosed`. Under `ProcessGroup.Own`, `p.kill` and
+`p.signalGroup` reach the group's members after the child has ended too, and are `AlreadyClosed` once the group is
+empty; before Linux 6.9 they are `System(ECHILD)`, sending nothing, where another wait in this process took the
+group's anchor.
 
 On release the config's `OnExit` policy brings the child down, then it is reaped and its handle closed:
 
@@ -948,13 +955,12 @@ val runtime = Emile.unsafeRuntime()   // create on the thread that initialised t
 runtime.shutdown()                    // from any thread the runtime created or registered
 ```
 
-Three rules bound it, and breaking any of them is a native fault rather than an exception: create it on the thread that
-initialised the Scala Native runtime; shut it down from a thread the runtime created or registered; and never enter
-Scala from a thread the runtime did not create.
+Create it on the thread that initialised the Scala Native runtime, and shut it down from a thread the runtime created or
+registered; breaking either is a native fault rather than an exception.
 
-That last rule is why a host thread cannot simply call in. `CInbox` is the crossing that respects it: the post side is C
-that emile ships, so a host thread executes no Scala at all, and the first Scala on the path runs on the loop thread
-after libuv has woken it.
+Scala Native 0.5.13 lets a thread it did not create run Scala through an exported method or a function-pointer callback,
+but emile's runtime and cats-effect are not shown to work from such a thread, so a host thread crosses into emile through
+`CInbox`'s C post, which runs no Scala. The first Scala on the path runs on the loop thread after libuv has woken it.
 
 ```scala
 CInbox.resource(capacityBytes = 64 * 1024, maxMessage = 4096).use: inbox =>
@@ -1009,8 +1015,8 @@ operation), while `write` and `connect` also carry an outstanding count. Threadp
 ## Compression - the `emile-compress` family
 
 Streaming compression over vendored C codecs - zlib-ng, brotli, and zstd - as fs2 pipes and stateful sessions.
-Compression is pure CPU work between byte streams: these modules depend on emile's stream and error vocabulary, never on
-the loop, so they compose anywhere an `EffStream` does. The core `emile-compress` module carries the shared
+Compression is CPU work between byte streams: these modules build on emile's stream and error vocabulary, and run on an
+emile runtime, which places each call on its loop worker or its offload lane (see [Offloading](#offloading)). The core `emile-compress` module carries the shared
 `CompressError` and `Budget`; each codec lives in its own module (above) with its own vendored C and licence.
 
 ### Two levels
@@ -1086,9 +1092,9 @@ emile's, so codec pipes and sessions run on an emile runtime; on another runtime
 ### Provisioning a codec's vendored C
 
 A codec module publishes a bare native-library requirement (`z-ng`, `brotli`, or `zstd`) in its descriptor; its C is
-shipped as source, and your build provisions it once. With **sbt-snx**, vendor it from source at the release tag the
-module is verified against - zlib-ng `2.3.3`, brotli `v1.2.1`, zstd `v1.5.7` - or rebind the name to a matching system
-install:
+shipped as source, and your build provisions it once. With **sbt-snx**, vendor it from source at the commit of the
+release the module is verified against - zlib-ng `2.3.3`, brotli `v1.2.1`, zstd `v1.5.7`, each pinned by commit, since a
+tag can be moved - or rebind the name to a matching system install:
 
 ```scala
 import snx.sbt.SNXImports.*
@@ -1101,7 +1107,7 @@ def level(arch: Arch): String = arch match
 SNX.libraries += NativeLibrary.inherited(
   "z-ng",
   Vendored
-    .git("https://github.com/zlib-ng/zlib-ng.git", "2.3.3")
+    .git("https://github.com/zlib-ng/zlib-ng.git", "12731092979c6d07f42da27da673a9f6c7b13586") // 2.3.3
     .cmake()
     .configure { case Linux(arch, _) =>
       Seq(
@@ -1114,7 +1120,7 @@ SNX.libraries += NativeLibrary.inherited(
 SNX.libraries += NativeLibrary.inherited(
   "brotli",
   Vendored
-    .git("https://github.com/google/brotli.git", "v1.2.1")
+    .git("https://github.com/google/brotli.git", "db24a98aed38a16de78cc05ca15cdd8dc2a0d92d") // v1.2.1
     .cmake("brotlienc", "brotlidec", "brotlicommon")
     .configure { case Linux(arch, _) =>
       Seq("-DBROTLI_DISABLE_TESTS=ON", "-DBROTLI_BUILD_TOOLS=OFF", s"-DCMAKE_C_FLAGS=-march=${level(arch)}")
@@ -1124,7 +1130,7 @@ SNX.libraries += NativeLibrary.inherited(
 SNX.libraries += NativeLibrary.inherited(
   "zstd",
   Vendored
-    .git("https://github.com/facebook/zstd.git", "v1.5.7")
+    .git("https://github.com/facebook/zstd.git", "f8745da6ff1ad1e7bab384bd1f9d742439278e99") // v1.5.7
     .cmake("libzstd_static")
     .directory("build/cmake")
     .configure { case Linux(arch, _) =>

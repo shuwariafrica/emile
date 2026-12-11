@@ -416,7 +416,6 @@ private[unsafe] object LibUVExtern:
   def uv_fs_fsync(loop: Ptr[Byte], req: Ptr[Byte], file: CInt, cb: LibUV.FSCB): CInt = extern
   def uv_fs_fdatasync(loop: Ptr[Byte], req: Ptr[Byte], file: CInt, cb: LibUV.FSCB): CInt = extern
   def uv_fs_fchmod(loop: Ptr[Byte], req: Ptr[Byte], file: CInt, mode: CInt, cb: LibUV.FSCB): CInt = extern
-  def uv_fs_futime(loop: Ptr[Byte], req: Ptr[Byte], file: CInt, atime: CDouble, mtime: CDouble, cb: LibUV.FSCB): CInt = extern
   def uv_fs_fchown(
     loop: Ptr[Byte],
     req: Ptr[Byte],
@@ -431,9 +430,6 @@ private[unsafe] object LibUVExtern:
   def uv_fs_realpath(loop: Ptr[Byte], req: Ptr[Byte], path: CString, cb: LibUV.FSCB): CInt = extern
   def uv_fs_access(loop: Ptr[Byte], req: Ptr[Byte], path: CString, mode: CInt, cb: LibUV.FSCB): CInt = extern
   def uv_fs_chmod(loop: Ptr[Byte], req: Ptr[Byte], path: CString, mode: CInt, cb: LibUV.FSCB): CInt = extern
-  def uv_fs_utime(loop: Ptr[Byte], req: Ptr[Byte], path: CString, atime: CDouble, mtime: CDouble, cb: LibUV.FSCB): CInt = extern
-  def uv_fs_lutime(loop: Ptr[Byte], req: Ptr[Byte], path: CString, atime: CDouble, mtime: CDouble, cb: LibUV.FSCB): CInt =
-    extern
   def uv_fs_chown(
     loop: Ptr[Byte],
     req: Ptr[Byte],

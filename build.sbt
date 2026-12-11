@@ -40,6 +40,8 @@ val emile =
     .settings(libraryDependencies += Dependencies.`munit-cats-effect` % Test)
     .settings(libraryDependencies += Dependencies.`boilerplate-testkit` % Test)
     .settings(nativeSettings)
+    // One threadpool worker, so a case holding it with a blocked open places a request queued behind it.
+    .settings(Test / test / envVars := Map("UV_THREADPOOL_SIZE" -> "1"))
 
 val `emile-fs2` =
   project
@@ -244,7 +246,8 @@ def nativeSettings: Seq[Setting[?]] = Seq(
   // -no-pie defensively for us until the non-PIC relocation source issue is resolved.
   SNX.modifiers += Modifier.platform { case Linux(_, _) => _.linkOptions("-no-pie") },
   // A fully-static musl test binary when EMILE_STATIC_LINK is set - links the toolchain's static libuv archive.
-  Test / SNX.modifiers += Modifier.platform { case Linux(_, Musl) if staticTestLink.value => _.linkOptions("-static") }
+  Test / SNX.modifiers += Modifier.platform { case Linux(_, Musl) if staticTestLink.value => _.linkOptions("-static") },
+  Test / SNX.mode := testLinkMode.value
 )
 
 // Native link settings shared by the compression modules. libuv and multithreading requirements
@@ -253,7 +256,8 @@ def nativeSettings: Seq[Setting[?]] = Seq(
 def compressNativeSettings: Seq[Setting[?]] = Seq(
   SNX.flags := { case Linux(_, _) => Flags.multithreaded },
   SNX.modifiers += Modifier.platform { case Linux(_, _) => _.linkOptions("-no-pie") },
-  Test / SNX.modifiers += Modifier.platform { case Linux(_, Musl) if staticTestLink.value => _.linkOptions("-static") }
+  Test / SNX.modifiers += Modifier.platform { case Linux(_, Musl) if staticTestLink.value => _.linkOptions("-static") },
+  Test / SNX.mode := testLinkMode.value
 )
 
 def publishSettings: Seq[Setting[?]] = Seq(

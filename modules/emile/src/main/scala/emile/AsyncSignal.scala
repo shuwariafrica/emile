@@ -31,8 +31,10 @@ final private class AsyncSignalState(val wakeups: Queue[IO, Unit], val consuming
   * no libuv handle, no descriptor, nothing to release - so it is a value rather than a resource. It
   * coalesces like an edge-triggered signal: a capacity-one circular buffer keeps only the latest
   * pending wake-up, so N rapid fires surface as M (`<=` N) elements. The stream is drained by a
-  * single subscriber. A thread the Scala Native runtime did not create must not run this, or any
-  * other Scala: that crossing is [[CInbox]].
+  * single subscriber. Scala Native 0.5.13 lets a thread it did not create run Scala through an
+  * exported method or a function-pointer callback, but emile's runtime and cats-effect are not
+  * shown to work from such a thread, so a host thread crosses into emile through [[CInbox]]'s C
+  * post, which runs no Scala.
   */
 opaque type AsyncSignal = AsyncSignalState
 

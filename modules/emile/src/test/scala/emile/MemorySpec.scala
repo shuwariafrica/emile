@@ -19,37 +19,12 @@ import scala.concurrent.duration.*
 
 import cats.effect.IO
 
-// Covers the Memory queries: total and free physical RAM, memory available to the process, and the
-// constrained-budget sentinel mapping.
+// The figures themselves are libuv's and the kernel's; emile's own rule is the mapping of libuv's
+// "no constraint" sentinels to an absent budget.
 final class MemorySpec extends EmileSuite:
-
-  test("total and free physical memory report positive figures") {
-    (
-      for
-        total <- Memory.total.absolve
-        free <- Memory.free.absolve
-        _ <- IO(assert(total > 0L))
-        _ <- IO(assert(free > 0L))
-        _ <- IO(assert(free <= total))
-      yield ()
-    ).timeout(5.seconds)
-  }
-
-  test("available memory is positive and does not exceed total") {
-    (
-      for
-        total <- Memory.total.absolve
-        available <- Memory.available.absolve
-        _ <- IO(assert(available > 0L))
-        _ <- IO(assert(available <= total))
-      yield ()
-    ).timeout(5.seconds)
-  }
 
   test("the constrained budget is absent or a positive figure") {
     Memory.constrained.absolve
       .flatMap(budget => IO(assert(budget.forall(_ > 0L))))
       .timeout(5.seconds)
   }
-
-end MemorySpec
