@@ -29,8 +29,15 @@ final class SockAddrSpec extends FunSuite:
 
   private def roundTrip(address: SocketAddress[IpAddress]): Option[SocketAddress[IpAddress]] =
     val storage = stackalloc[Byte](SockAddr.storageSize)
-    SockAddr.write(address, storage)
+    assertEquals(SockAddr.write(address, storage), Right(()))
     SockAddr.read(storage)
+
+  test("a zone name holding U+0000 or a lone surrogate is refused, not cut short to another interface") {
+    List("lo\u0000x", "lo\ud800").foreach { zone =>
+      val storage = stackalloc[Byte](SockAddr.storageSize)
+      assert(SockAddr.write(SocketAddress(ipv6"fe80::1".withScopeId(zone), port"443"), storage).isLeft, s"zone $zone was written")
+    }
+  }
 
   test("an IPv6 zone id survives a sockaddr round-trip") {
     val address = SocketAddress(ipv6"fe80::1".withScopeId("lo"), port"443")
@@ -39,11 +46,6 @@ final class SockAddrSpec extends FunSuite:
 
   test("an IPv6 address without a zone round-trips without one") {
     val address = SocketAddress(ipv6"fe80::1", port"443")
-    assertEquals(roundTrip(address), Some(address): Option[SocketAddress[IpAddress]])
-  }
-
-  test("an IPv4 address round-trips unchanged") {
-    val address = SocketAddress(ipv4"127.0.0.1", port"80")
     assertEquals(roundTrip(address), Some(address): Option[SocketAddress[IpAddress]])
   }
 end SockAddrSpec

@@ -52,8 +52,8 @@ private[emile] object StaleReclaim:
   // scalafix:off DisableSyntax
 
   private def probeAndUnlink(path: String): Either[EmileError.Bind, Boolean] =
-    Zone:
-      val cPath = toCString(path)
+    CTexts.of("socket path", path)(EmileError.Bind.InvalidAddress(_)).flatMap { text =>
+      val cPath = text.unsafePtr
       val info = stackalloc[stat.stat]()
       if stat.lstat(cPath, info) != 0 then Right(false)
       else if stat.S_ISSOCK(info._13) == 0 then Right(false)
@@ -63,6 +63,7 @@ private[emile] object StaleReclaim:
           case Right(false) => Right(false)
           case Right(true) =>
             if unistd.unlink(cPath) != 0 then Left(BindMapping.fromCode(ErrorCode(-libcErrno.errno))) else Right(true)
+    }
 
   // Right(true) = nothing is accepting there; Right(false) = a live listener; Left = a code the
   // caller surfaces as it stands.

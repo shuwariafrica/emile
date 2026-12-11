@@ -26,7 +26,6 @@ import cats.data.NonEmptyList
   * trace. `getMessage` is overridden per case for lazy derivation; the base constructor receives an
   * empty-string placeholder.
   */
-@scala.annotation.internal.sharable
 sealed abstract class EmileError(message: String, cause: Option[Throwable]) extends TypedError(message, cause)
 
 /** The [[EmileError]] hierarchy - one sealed sub-trait per failure domain (`Bind`, `Connect`,
@@ -45,7 +44,7 @@ object EmileError:
   // other (scala/scala3#22950). emile's own channels observe through ErrorTest, which tests a
   // singleton by identity.
 
-  /** Failures from `TCP.bind` and `IPC.bind`. */
+  /** Failures establishing a listener: `TCP.bind`, `IPC.bind` and their adopts. */
   sealed trait Bind extends EmileError
 
   object Bind:
@@ -62,6 +61,14 @@ object EmileError:
       * mode requested on an abstract or autobind socket.
       */
     final case class InvalidAddress(detail: String) extends EmileError(s"Invalid address: $detail", None) with Bind
+
+    /** A descriptor an adopt does not take, named by what it is; it is left as it was, the
+      * caller's.
+      */
+    final case class InvalidDescriptor(found: DescriptorKind) extends EmileError(s"Invalid descriptor: $found", None) with Bind
+
+    /** An option the adopt sets on every connection that the listener's protocol does not take. */
+    final case class InvalidOption(detail: String) extends EmileError(s"Invalid option: $detail", None) with Bind
 
     final case class System(code: ErrorCode) extends EmileError("", None) with Bind:
       override def getMessage: String = ErrorCode.describe(code)
@@ -223,9 +230,8 @@ object EmileError:
       def unapply(u: Unexpected): Some[Throwable] = Some(u.cause)
   end IO
 
-  /** Failures from `Process.spawn` / `Process.spawnDetached`. A spawn failure is synchronous:
-    * `uv_spawn` returns the exec errno and the exit callback never fires, so this is the
-    * acquisition error, never a value on the running process.
+  /** Failures from `Process.spawn` / `Process.spawnDetached`: the child's set-up or exec failed, or
+    * it could not be created. It is the acquisition's error, never a value on the running process.
     */
   sealed trait Spawn extends EmileError
 
@@ -264,6 +270,12 @@ object EmileError:
       * retried.
       */
     final case class TemporaryFailure(host: String) extends EmileError(s"Temporary name-resolution failure: $host", None) with DNS
+
+    /** Host text the resolver door refuses before any resolution: neither an IP literal every
+      * reader reads alike nor a resolver name. `detail` says what the text is and what to pass
+      * instead.
+      */
+    final case class InvalidName(detail: String) extends EmileError(s"Invalid host name: $detail", None) with DNS
 
     final case class System(code: ErrorCode) extends EmileError("", None) with DNS:
       override def getMessage: String = ErrorCode.describe(code)
@@ -331,6 +343,8 @@ object EmileError:
       case Connect.System(code) => transientConnectCode(code)
       case _: DNS.TemporaryFailure => true
       case _: DNS.UnknownHost => false
+      // The same text is refused again: a fresh attempt changes nothing.
+      case _: DNS.InvalidName => false
       case _: DNS.System => false
       case _: DNS.Unexpected => false
   end extension
@@ -378,9 +392,10 @@ private[emile] object IOMapping:
     case ErrorCode.EMSGSIZE => EmileError.IO.MessageTooLarge
     case other => EmileError.IO.System(other)
 
-// Maps a `uv_spawn` exec errno to a typed `EmileError.Spawn`, falling through to
-// `EmileError.Spawn.System` for codes with no dedicated case. `ENOENT` (no such executable) and
-// `EACCES` / `EPERM` (not executable) are the two exec failures with named cases.
+// Maps a spawn's errno - the child's, from its set-up or exec, or the creation's - to a typed
+// `EmileError.Spawn`, falling through to `EmileError.Spawn.System` for codes with no dedicated case.
+// `ENOENT` (no such executable) and `EACCES` / `EPERM` (not executable) are the two exec failures
+// with named cases.
 private[emile] object SpawnMapping:
   def fromCode(code: ErrorCode): EmileError.Spawn = code match
     case ErrorCode.ENOENT => EmileError.Spawn.NotFound

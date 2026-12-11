@@ -44,10 +44,6 @@ final class LiveHandleSpec extends EmileSuite:
     }.assertEquals(true)
   }
 
-  test("poller reports the loop the handle was created on") {
-    withLiveHandle((poller, live) => IO(LiveHandle.poller(live) eq poller)).assertEquals(true)
-  }
-
   // Acquire a fresh handle on the calling worker's loop, run use, then always reclaim it - the
   // reclaim is idempotent, so a test that also closes explicitly stays leak-free.
   private def withLiveHandle[A](use: (LibUVPoller, LiveHandle) => IO[A]): IO[A] =

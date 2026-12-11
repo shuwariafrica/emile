@@ -38,7 +38,7 @@ final class ShutdownSpec extends munit.FunSuite:
   test("an inbox left open when its runtime shuts down refuses a later post") {
     val runtime = joiningEveryWorker()
     val handle = Promise[Ptr[Byte]]()
-    Inbox
+    CInbox
       .resource(4096, 512)
       .use(inbox => IO(handle.success(inbox.unsafeHandle)) *> IO.never[Unit])
       .absolve

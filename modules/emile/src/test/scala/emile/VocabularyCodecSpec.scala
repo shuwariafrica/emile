@@ -17,6 +17,7 @@ package emile
 
 import boilerplate.ValueCodec
 import boilerplate.testkit.ValueCodecLaws
+import boilerplate.testkit.fixtures.*
 
 import munit.ScalaCheckSuite
 import org.scalacheck.Arbitrary
@@ -59,8 +60,7 @@ final class VocabularyCodecSpec extends ScalaCheckSuite, ValueCodecLaws:
   }
 
   test("Catchable admits every watchable signal and refuses SIGKILL and SIGSTOP") {
-    assert(CatchableSignal.of(9).isLeft)
-    assert(CatchableSignal.of(19).isLeft)
+    PlatformFixtures.uncatchable.foreach(signal => assert(CatchableSignal.of(SignalNumber.unwrap(signal)).isLeft, s"$signal was admitted"))
     assert(CatchableSignal.of(SignalNumber.unwrap(PlatformFixtures.termination)).isRight)
   }
 

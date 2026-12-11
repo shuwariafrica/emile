@@ -6,7 +6,7 @@ object Dependencies:
   val `fs2-core` = "co.fs2" %% "fs2-core" % "3.16.0"
   val `fs2-io` = `fs2-core`.withName("fs2-io")
   val `ip4s-core` = "com.comcast" %% "ip4s-core" % "3.8.0"
-  val `boilerplate` = "africa.shuwari" %% "boilerplate" % "0.15.2"
+  val `boilerplate` = "africa.shuwari" %% "boilerplate" % "0.17.0"
   val `boilerplate-effect` = boilerplate.withName("boilerplate-effect")
   val `boilerplate-fs2` = boilerplate.withName("boilerplate-fs2")
   val `boilerplate-testkit` = boilerplate.withName("boilerplate-testkit")

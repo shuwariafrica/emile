@@ -8,6 +8,7 @@ This document covers what you need to build Émile from source, run its tests, a
 - **An sbt launcher** (`sbt` on your `$PATH`). `project/build.properties` pins emile's sbt version; the launcher fetches
   it automatically. No system-wide sbt-2.x install is required.
 - **Native toolchain.** `clang` (16 or newer recommended) and `lld`. Émile is Linux-only.
+- **Linux 5.4 or later**, whose pidfds emile names its child processes by.
 - **libuv >= 1.51, with its development package.** emile's `@extern` bindings link against the system libuv and its
   shipped C includes `<uv.h>`, so both the linkable library and the headers are needed: `apt install libuv1-dev`,
   `dnf install libuv-devel`, or `apk add libuv-dev`. RHEL 10, Ubuntu 26.04, Alpine 3.23, and Fedora all ship a

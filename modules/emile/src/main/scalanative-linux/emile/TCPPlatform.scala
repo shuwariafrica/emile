@@ -15,6 +15,8 @@
  */
 package emile
 
+import scala.scalanative.unsafe.*
+
 import boilerplate.effect.Eff
 import boilerplate.effect.EffResource
 import cats.effect.IO
@@ -52,12 +54,48 @@ private[emile] object TCPPlatform:
     * the process listened on itself - into a [[TCPServer]] on the acquiring worker's loop. The
     * descriptor's ownership passes to the handle and it is closed with the server; the caller must
     * not close it itself. `uv_listen` is re-armed on the adopted handle, which the kernel accepts
-    * for an already-listening socket.
+    * for an already-listening socket. Any other descriptor than a listening TCP or MPTCP stream
+    * socket over IPv4 or IPv6 is refused with [[EmileError.Bind.InvalidDescriptor]], naming what it
+    * is, and left as it was; an MPTCP listener whose kernel does not take an option `options` sets
+    * on each connection is refused with [[EmileError.Bind.InvalidOption]].
     */
   def adopt(fd: Int, options: TCPOptions): EffResource[EmileError.Bind, TCPServer] =
     EffResource.make[EmileError.Bind, TCPServer](adoptAcquire(fd, options))(server => StreamServer.release(server))
 
   private def adoptAcquire(fd: Int, options: TCPOptions): Eff[EmileError.Bind, TCPServer] =
+    adoptRefusal(fd, options).fold(adoptChecked(fd, options))(Eff.fail(_))
+
+  // What TCP.adopt takes, read before the descriptor is touched: a listening IPv4 or IPv6 stream socket
+  // whose protocol is TCP or MPTCP (which serves a peer without MPTCP as TCP). An MPTCP listener must also
+  // take each SOL_TCP option `options` sets on every connection it accepts, which an older kernel's MPTCP
+  // refuses; the listener's answer is each connection's.
+  private def adoptRefusal(fd: Int, options: TCPOptions): Option[EmileError.Bind] =
+    DescriptorKind.readNow(fd) match
+      case Left(code) => Some(EmileError.Bind.System(ErrorCode(code)))
+      case Right(DescriptorKind.Socket(SocketFamily.IPv4(IPProtocol.TCP) | SocketFamily.IPv6(IPProtocol.TCP), SocketType.Stream, true)) =>
+        None
+      case Right(
+            DescriptorKind.Socket(SocketFamily.IPv4(IPProtocol.MPTCP) | SocketFamily.IPv6(IPProtocol.MPTCP), SocketType.Stream, true)
+          ) =>
+        optionRefusal(fd, options)
+      case Right(found) => Some(EmileError.Bind.InvalidDescriptor(found))
+
+  // Linux's SOL_TCP numbers for the options TCPOptions sets on each connection.
+  private val TcpOptionNames: Map[Int, String] = Map(1 -> "TCP_NODELAY", 4 -> "TCP_KEEPIDLE", 5 -> "TCP_KEEPINTVL", 6 -> "TCP_KEEPCNT")
+
+  private def optionRefusal(fd: Int, options: TCPOptions): Option[EmileError.Bind] =
+    val wanted = (if options.noDelay then List(1) else Nil) ++ (if options.keepAlive.isDefined then List(4, 5, 6) else Nil)
+    if wanted.isEmpty then None
+    else
+      val codes = stackalloc[CInt](wanted.length)
+      wanted.zipWithIndex.foreach((code, i) => codes(i) = code)
+      val rc = DescriptorNative.emile_descriptor_takes_tcp(fd, codes, wanted.length)
+      if rc == 0 then None
+      else if rc > 0 then
+        Some(EmileError.Bind.InvalidOption(s"${TcpOptionNames.getOrElse(rc, rc.toString)}: this kernel's MPTCP does not take it"))
+      else Some(EmileError.Bind.System(ErrorCode(rc)))
+
+  private def adoptChecked(fd: Int, options: TCPOptions): Eff[EmileError.Bind, TCPServer] =
     Eff.attempt(
       for
         poller <- LibUVPollingSystem.currentPoller

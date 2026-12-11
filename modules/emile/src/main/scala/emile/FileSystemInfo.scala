@@ -38,11 +38,10 @@ final case class FileSystemInfo(
   fragmentSize: Long
 ) derives CanEqual
 
-/** The `uv_statfs_t` reader for [[FileSystemInfo]]. */
+/** The platform-record reader for [[FileSystemInfo]]. */
 object FileSystemInfo:
 
-  // Reads the leading eight uint64 fields of the malloc'd uv_statfs_t at req->ptr; called before the
-  // request cleanup that frees it. The f_spare[3] tail is not read.
+  // Reads the record an arm's statfs filled, before the request holding it is freed.
   private[emile] def fromStatfs(s: Ptr[LibUV.Statfs]): FileSystemInfo =
     FileSystemInfo(
       fsType = s._1.toLong,
@@ -54,5 +53,3 @@ object FileSystemInfo:
       filesFree = s._7.toLong,
       fragmentSize = s._8.toLong
     )
-
-end FileSystemInfo

@@ -39,6 +39,8 @@ object Uid extends OpaqueType[Uid, Long], OpaqueType.Eq[Uid]:
 
   def unwrap(value: Uid): Long = value
 
+  extension (a: Uid) def value: Long = a
+
   protected inline def validate(value: Long): Either[Error, Long] =
     if value >= 0L && value <= MaxValue then Right(value)
     else Left(ValueCodec.Invalid(s"user identifier must be in 0..$MaxValue"))
@@ -78,6 +80,8 @@ object Gid extends OpaqueType[Gid, Long], OpaqueType.Eq[Gid]:
   protected inline def wrap(value: Long): Gid = value
 
   def unwrap(value: Gid): Long = value
+
+  extension (a: Gid) def value: Long = a
 
   protected inline def validate(value: Long): Either[Error, Long] =
     if value >= 0L && value <= MaxValue then Right(value)

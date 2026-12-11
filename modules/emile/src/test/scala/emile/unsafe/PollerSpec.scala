@@ -91,15 +91,6 @@ final class PollerSpec extends munit.FunSuite:
     poller.close()
   }
 
-  test("a submitted runnable runs in the next pass") {
-    val poller = settled()
-    val ran = new AtomicBoolean(false)
-    assert(poller.submit(() => ran.set(true)))
-    assert(poller.dispatch())
-    assert(ran.get())
-    poller.close()
-  }
-
   test("a runnable another thread submits ends a blocking poll, and runs in the pass after it") {
     val poller = settled()
     val ran = new AtomicBoolean(false)

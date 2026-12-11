@@ -75,7 +75,7 @@ object IPCAddress:
       Some("a socket mode applies only to a filesystem-path server; an abstract or autobind socket has no file to chmod")
     else if options.stale == StalePolicy.Reclaim && !isFilesystemPath(address) then
       Some("StalePolicy.Reclaim applies only to a filesystem-path server; an abstract or autobind socket leaves no file")
-    else None
+    else pathRefusal(address)
 
   // The reason `address` cannot be connected to, or `None`.
   private[emile] def validateConnect(address: IPCAddress): Option[String] =
@@ -83,7 +83,14 @@ object IPCAddress:
     else if address == IPCAddress.Autobind then Some("IPCAddress.Autobind is bind-only; use IPC.bind for an unnamed listener")
     else if address == IPCAddress.Path("") then Some("an IPC connect path must be non-empty")
     else if wireNameLength(address) > SunPathMax then Some(nameTooLong)
-    else None
+    else pathRefusal(address)
+
+  // A path is copied into sockaddr_un with its length, and the kernel stops at U+0000, so a path holding
+  // one names another file; it is refused, as the one door for text into C refuses it. An abstract
+  // name is bytes, passed with its length, and may hold U+0000.
+  private def pathRefusal(address: IPCAddress): Option[String] = address match
+    case IPCAddress.Path(value) => CTexts.of("socket path", value)(identity).left.toOption
+    case _ => None
 
   // Whether `address` names a filesystem entry - the only form with a socket file to chmod, to reclaim, or to
   // unlink.

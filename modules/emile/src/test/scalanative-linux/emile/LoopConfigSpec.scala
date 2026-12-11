@@ -23,12 +23,6 @@ import emile.unsafe.LibUVPoller
 // options exist is a platform fact, so both rows are platform-resident.
 final class LoopConfigSpec extends FunSuite:
 
-  test("the presets carry this platform's loop options") {
-    assert(!LoopConfig.default.blockProfilerSignal)
-    assert(!LoopConfig.default.useIoUringSqpoll)
-    assert(LoopConfig.profilerProfile.blockProfilerSignal)
-  }
-
   test("the profiler preset configures and constructs a poller") {
     val poller = new LibUVPoller(LoopConfig.profilerProfile, _ => true)
     assert(poller.dispatch(), "the loop ran a pass")

@@ -17,6 +17,7 @@ package emile
 
 import scala.annotation.targetName
 import scala.concurrent.duration.DurationInt
+import scala.language.experimental.captureChecking
 import scala.scalanative.libc.errno as libcErrno
 import scala.scalanative.libc.stdlib
 import scala.scalanative.posix.errno as posixErrno
@@ -26,7 +27,7 @@ import scala.scalanative.posix.sys.socket as posixSocket
 import scala.scalanative.unsafe.*
 import scala.scalanative.unsigned.*
 
-import boilerplate.Slice
+import boilerplate.NativeBuffer
 import boilerplate.effect.Eff
 import boilerplate.effect.EffResource
 import boilerplate.nullable.*
@@ -37,14 +38,16 @@ import fs2.Chunk
 import com.comcast.ip4s.IpAddress
 import com.comcast.ip4s.SocketAddress
 
-import emile.unsafe.CallbackBridge
+import emile.unsafe.Buffers
 import emile.unsafe.LibUV
 import emile.unsafe.LibUVPoller
 import emile.unsafe.LiveHandle
-import emile.unsafe.ResizableBuffer
+import emile.unsafe.Poller
+import emile.unsafe.RequestCompletion
 import emile.unsafe.Routing
 import emile.unsafe.SockAddr
 import emile.unsafe.SocketOptions
+import emile.unsafe.StatusCompletion
 
 // The per-socket state: the shared stream state (live handle, read buffer, read/write guards) plus the
 // captured local and peer addresses, reinterpreted at the socket's AddressOf[K] by the accessors.
@@ -52,7 +55,7 @@ final private class StreamSocketState(
   live: LiveHandle,
   val address: Matchable,
   val peerAddress: Matchable,
-  readBuffer: ResizableBuffer
+  readBuffer: NativeBuffer
 ) extends StreamState(live, readBuffer)
 
 /** The kind of a connected stream socket - the phantom tag that distinguishes a TCP socket from an
@@ -108,6 +111,8 @@ type AddressOf[K <: SocketKind] = K match
 object Socket:
 
   given canEqual: [K <: SocketKind] => CanEqual[Socket[K], Socket[K]] = CanEqual.derived
+
+  export SocketSeams.*
 
   extension [K <: SocketKind](socket: Socket[K])
 
@@ -168,44 +173,6 @@ object Socket:
     inline def write(chunks: Seq[Chunk[Byte]]): Eff[EmileError.IO, Unit] =
       StreamCore.writeChunks(socket, chunks)
 
-    /** Reads one chunk and hands `f` a borrowed [[boilerplate.Slice Slice]] over the receive
-      * buffer, sparing the copy the `Chunk`-returning read makes. The slice - and the memory it
-      * views - is valid only while `f` runs, as the next read reuses the buffer, so `f` must not
-      * retain it; copy out with `slice.toArray` to persist a value beyond it. `None` once the peer
-      * half-closes.
-      */
-    @targetName("ext_readSlice")
-    inline def read[E <: Throwable, A](f: Slice => Eff[E, A]): Eff[EmileError.IO | E, Option[A]] =
-      StreamCore.readPtrOnce(socket, f)
-
-    /** Write `slice` with no copy. The region is borrowed by the write until the effect completes,
-      * so do not mutate the written range while it is in flight; an array-backed slice keeps its
-      * backing array reachable for the duration, and a pointer-backed slice inherits
-      * [[boilerplate.Slice Slice]]'s caller-keeps-alive contract. A reusable write scratch is a
-      * codec-owned `Array[Byte]` filled then framed as `Slice.of(array, 0, n)`, its completion
-      * sequenced before the next fill; see the write-path section of the README.
-      */
-    @targetName("ext_writeSlice")
-    inline def write(slice: Slice): Eff[EmileError.IO, Unit] =
-      StreamCore.writeSlice(socket, slice)
-
-    /** Write `slices` as one ordered, atomic `uv_write` gathering every region, so a batch cannot
-      * interleave with a concurrent writer. Empty slices are skipped; each region is borrowed until
-      * the effect completes, as with the single-slice `write`.
-      */
-    @targetName("ext_writeSlices")
-    inline def write(slices: Seq[Slice]): Eff[EmileError.IO, Unit] =
-      StreamCore.writeSlices(socket, slices)
-
-    /** Synchronous best-effort write of `slice` on the owning loop thread via `uv_try_write` - no
-      * queueing, no callback. Returns the bytes accepted immediately, which may be fewer than
-      * `slice.length` (or zero when the send buffer is full); write the remainder with
-      * `write(slice.drop(n))`. The region is borrowed for the call only.
-      */
-    @targetName("ext_tryWrite")
-    inline def tryWrite(slice: Slice): Eff[EmileError.IO, Int] =
-      StreamCore.tryWriteSlice(socket, slice)
-
     /** Zero-copy kernel-to-socket via `uv_fs_sendfile` - one best-effort syscall, returning the
       * bytes actually sent, which may be fewer than `length` (0 when the socket send buffer is
       * full). It bypasses libuv's write queue, so a concurrent [[write]] or [[endOfOutput]] on the
@@ -216,15 +183,6 @@ object Socket:
     @targetName("ext_sendFile")
     inline def sendFile(file: OpenFile, offset: Long, length: Long): Eff[EmileError.IO, Long] =
       sendFileFromOpen(socket, file, offset, length)
-
-    /** Reads continuously, running `onChunk` inline on the owning loop thread with a borrowed
-      * [[boilerplate.Slice Slice]] over each chunk until end of input - the persistent form of the
-      * borrowed `read`. `onChunk` therefore must neither block (it would stall that worker's I/O)
-      * nor retain its slice past returning; a `Left(e)` stops the read early.
-      */
-    @targetName("ext_consume")
-    inline def consume[E <: Throwable](onChunk: Slice => Either[E, Unit]): Eff[EmileError.IO | E, Unit] =
-      StreamCore.consumeAll(socket, onChunk)
 
     /** Runs `thunk` on the socket's owning loop thread, so thread-unsafe C state - a stateful
       * native protocol codec, say - can be confined to the one thread that also drives this
@@ -316,7 +274,10 @@ object Socket:
     address: Matchable,
     peerAddress: Matchable
   ): Socket[K] =
-    new StreamSocketState(LiveHandle(poller, handle), address, peerAddress, ResizableBuffer(StreamCore.DefaultReadSize))
+    new StreamSocketState(LiveHandle(poller, handle), address, peerAddress, Buffers.allocate(StreamCore.DefaultReadSize))
+
+  // The stream state behind a socket, for the seams that lend and take its bytes.
+  private[emile] def state(socket: AnySocket): StreamState = socket
 
   // The canonical release for a socket - the shared `StreamCore` reclamation: stop any
   // in-flight read, reclaim the handle, and free the per-socket buffer.
@@ -367,8 +328,7 @@ object Socket:
     if rc != 0 then Left(rc)
     else SockAddr.read(storage).toRight(0)
 
-  // FFI: handle/req allocation null-checks, stackalloc fd cell for uv_fileno, C-bridge asInstanceOf
-  // recoveries.
+  // FFI: handle/req allocation null-checks, stackalloc fd cell for uv_fileno.
   // scalafix:off DisableSyntax
 
   private def shutdownWrite(socket: StreamSocketState): IO[Unit] =
@@ -380,24 +340,26 @@ object Socket:
           if socket.sendFileActive then cb(Left(EmileError.IO.ConflictingOperation))
           else
             val req = allocShutdownReq()
+            Poller.storeReq(poller(socket), req, shutdownCompletion(cb), cancellable = false)
             val rc = LibUV.uv_shutdown(req, handle, shutdownCb)
             if rc < 0 then
+              Poller.unstoreReq(poller(socket), req)
               stdlib.free(req)
               cb(Left(IOMapping.fromCode(ErrorCode(rc))))
-            else
-              socket.outputShutdown = true
-              CallbackBridge.storeReq(poller(socket), req, shutdownDeliver(poller(socket), cb))
+            else socket.outputShutdown = true
           None
 
-  private def shutdownDeliver(poller: LibUVPoller, cb: Either[Throwable, Unit] => Unit): (Int, Ptr[Byte]) => Unit =
-    (status, req) =>
-      CallbackBridge.releaseReq(poller, req)
-      stdlib.free(req)
-      if status < 0 then cb(Left(IOMapping.fromCode(ErrorCode(status))))
-      else cb(Right(()))
+  private def shutdownCompletion(cb: Either[Throwable, Unit] => Unit): StatusCompletion =
+    StatusCompletion(
+      status => if status < 0 then cb(Left(IOMapping.fromCode(ErrorCode(status)))) else cb(Right(())),
+      t => cb(Left(EmileError.IO.Unexpected(t)))
+    )
 
   private val shutdownCb: LibUV.ShutdownCB = (req: Ptr[Byte], status: CInt) =>
-    CallbackBridge.loadReq[(Int, Ptr[Byte]) => Unit](req).apply(status, req)
+    Poller.enterFinalReq(req)(stdlib.free(req)) {
+      case completion: StatusCompletion => completion.complete(status)
+      case _ => ()
+    }
 
   // uv_shutdown half-closes only the write side, so the read half-close is a raw shutdown(fd, SHUT_RD);
   // on Linux a libuv error is -errno, so failures still map through IOMapping.
@@ -433,15 +395,15 @@ object Socket:
                 socket.readTerminate = null
                 terminate(EmileError.IO.AlreadyClosed)
               LibUV.uv_read_stop(handle): Unit
-              // The completion holder frees the handle in the close callback, as closeHandle does; the
-              // reset sends a RST rather than a FIN. Any read receiver in the slot is superseded (the
-              // read is stopped) and replaced at the same anchor key, so nothing leaks.
-              CallbackBridge.store(poller(socket), handle, new Routing.CloseCompletion(poller(socket), cb))
+              // The close callback frees the handle, as closeHandle's does; the reset sends a RST rather
+              // than a FIN. Any read receiver in the slot is released first (the read is stopped).
+              Poller.clear(poller(socket), handle)
+              Poller.store(poller(socket), handle, new Routing.CloseCompletion(cb))
               val rc = LibUV.uv_tcp_close_reset(handle, Routing.closeHandleCb)
               if rc < 0 then
                 // libuv declined to close (a pending shutdown, or a refused SO_LINGER); the handle stays
                 // live for the socket's own release. Drop the completion holder and surface the code.
-                CallbackBridge.clear(poller(socket), handle)
+                Poller.clear(poller(socket), handle)
                 cb(Left(IOMapping.fromCode(ErrorCode(rc))))
                 None
               else
@@ -493,16 +455,17 @@ object Socket:
       None
     else
       val req = allocFsReq()
+      Poller.storeReq(poller(socket), req, sendFileCompletion(socket, cb), cancellable = true)
       val rc2 = LibUV.uv_fs_sendfile(poller(socket).loop, req, !fdCell, OpenFile.descriptor(file), offset, length.toCSize, fsCb)
       if rc2 < 0 then
+        Poller.unstoreReq(poller(socket), req)
         cleanupFsReq(req)
         cb(Left(IOMapping.fromCode(ErrorCode(rc2))))
         None
       else
         socket.sendFileActive = true
-        CallbackBridge.storeReq(poller(socket), req, sendFileDeliver(poller(socket), socket, cb))
-        // Cancellation cancels the queued sendfile; its callback fires UV_ECANCELED, which
-        // sendFileDeliver maps to an error and frees the request (clearing sendFileActive). Guard on
+        // Cancellation cancels the queued sendfile; its callback fires UV_ECANCELED, which the
+        // completion maps to an error before the request is freed (clearing sendFileActive). Guard on
         // sendFileActive: if the deliver already ran (freed the req, cleared the flag) this is a no-op,
         // so the finaliser never uv_cancels a freed request (single-flight, so the flag pins this req).
         Some(Routing.onOwner(poller(socket)):
@@ -510,23 +473,27 @@ object Socket:
     end if
   end startSendFile
 
-  private def sendFileDeliver(
-    poller: LibUVPoller,
-    socket: StreamSocketState,
-    cb: Either[Throwable, Long] => Unit
-  ): Ptr[Byte] => Unit =
-    req =>
-      val result = LibUV.uv_fs_get_result(req).toLong
-      socket.sendFileActive = false
-      CallbackBridge.releaseReq(poller, req)
-      cleanupFsReq(req)
-      // A full send buffer surfaces as UV_EAGAIN; report it as 0 bytes sent (as tryWrite does),
-      // matching the best-effort "bytes actually sent" contract.
-      if result >= 0L then cb(Right(result))
-      else if result.toInt == ErrorCode.EAGAIN.value then cb(Right(0L))
-      else cb(Left(IOMapping.fromCode(ErrorCode(result.toInt))))
+  private def sendFileCompletion(socket: StreamSocketState, cb: Either[Throwable, Long] => Unit): RequestCompletion =
+    RequestCompletion(
+      req =>
+        val result = LibUV.uv_fs_get_result(req).toLong
+        socket.sendFileActive = false
+        // A full send buffer surfaces as UV_EAGAIN; report it as 0 bytes sent (as tryWrite does),
+        // matching the best-effort "bytes actually sent" contract.
+        if result >= 0L then cb(Right(result))
+        else if result.toInt == ErrorCode.EAGAIN.value then cb(Right(0L))
+        else cb(Left(IOMapping.fromCode(ErrorCode(result.toInt))))
+      ,
+      t =>
+        socket.sendFileActive = false
+        cb(Left(EmileError.IO.Unexpected(t)))
+    )
 
-  private val fsCb: LibUV.FSCB = (req: Ptr[Byte]) => CallbackBridge.loadReq[Ptr[Byte] => Unit](req).apply(req)
+  private val fsCb: LibUV.FSCB = (req: Ptr[Byte]) =>
+    Poller.enterFinalReq(req)(cleanupFsReq(req)) {
+      case completion: RequestCompletion => completion.complete(req)
+      case _ => ()
+    }
 
   private def noDelayOn(socket: StreamSocketState, enabled: Boolean): Eff[EmileError.IO, Unit] =
     Eff.lift(

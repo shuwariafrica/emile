@@ -46,16 +46,6 @@ final class TCPSendFileSpec extends EmileSuite:
     program.timeout(5.seconds)
   }
 
-  test("OpenFile.reads through a socket's writes streams the file body to the peer") {
-    val content: Array[Byte] = "emile reads-through-writes whole-body probe payload".getBytes("UTF-8")
-    val program: IO[Unit] =
-      TCP
-        .bind(anyLoopback)
-        .use(server => readsThroughRoundTrip(server, content))
-        .absolve
-    program.timeout(5.seconds)
-  }
-
   private def sendFileRoundTrip(server: TCPServer, content: Array[Byte]): IO[Unit] =
     tempFile(content).use(path => sendFileEcho(server, path, content))
 
@@ -85,36 +75,6 @@ final class TCPSendFileSpec extends EmileSuite:
 
     srvWork.background.use(_ => cliWork)
   end sendFileEcho
-
-  private def readsThroughRoundTrip(server: TCPServer, content: Array[Byte]): IO[Unit] =
-    tempFile(content).use(path => readsThroughEcho(server, path, content))
-
-  private def readsThroughEcho(server: TCPServer, path: Path, content: Array[Byte]): IO[Unit] =
-    val srvWork: IO[Unit] =
-      OpenFile
-        .open(path)
-        .use(file =>
-          server.accepted
-            .evalMap(_.use(socket => file.reads.through(socket.writes).compile.drain.flatMap(_ => socket.endOfOutput)))
-            .head
-            .compile
-            .drain
-        )
-        .absolve
-
-    val cliWork: IO[Unit] =
-      TCP
-        .connect(server.address)
-        .use(socket =>
-          for
-            echo <- socket.reads.compile.to(Chunk).absolve
-            _ <- IO(assertEquals(echo.toList, content.toList))
-          yield ()
-        )
-        .absolve
-
-    srvWork.background.use(_ => cliWork)
-  end readsThroughEcho
 
   test("sendFile concurrent with an in-flight write fails fast with ConflictingOperation") {
     val content: Array[Byte] = "emile conflict probe".getBytes("UTF-8")

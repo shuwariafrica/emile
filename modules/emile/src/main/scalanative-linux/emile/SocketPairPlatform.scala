@@ -95,7 +95,7 @@ private[emile] object SocketPairPlatform:
         Left(openRc)
       else Right(handle)
 
-  private val freeHandleCb: LibUV.CloseCB = (handle: Ptr[Byte]) => stdlib.free(handle)
+  private val freeHandleCb: LibUV.CloseCB = Routing.freeHandleCb
 
   // scalafix:on DisableSyntax
 

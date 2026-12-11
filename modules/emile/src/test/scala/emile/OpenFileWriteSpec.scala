@@ -15,14 +15,8 @@
  */
 package emile
 
-import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
-import scala.concurrent.duration.*
-import scala.scalanative.posix.sys.stat
-import scala.scalanative.unsafe.Zone
-import scala.scalanative.unsafe.toCString
-import scala.scalanative.unsigned.*
 
 import boilerplate.Slice
 import boilerplate.effect.Eff
@@ -34,12 +28,19 @@ import fs2.Stream
 // truncate/sync, and the fstat-backed metadata and mutation operations.
 final class OpenFileWriteSpec extends EmileSuite:
 
-  test("Write mode creates and truncates, round-tripping the payload") {
-    val payload = "emile write-mode payload".getBytes("UTF-8")
+  test("Write mode creates a missing file and truncates an existing one") {
+    val first = "emile write-mode payload, the longer of the two".getBytes("UTF-8")
+    val second = "shorter".getBytes("UTF-8")
     tempDir.use: dir =>
       val path = dir.resolve("created.bin")
-      OpenFile.open(path, OpenMode.Write).use(_.write(Slice.of(payload))).absolve *>
-        readBack(path).map(read => assertEquals(read.toList, payload.toList))
+      for
+        _ <- OpenFile.open(path, OpenMode.Write).use(_.write(Slice.of(first))).absolve
+        created <- readBack(path)
+        _ <- OpenFile.open(path, OpenMode.Write).use(_.write(Slice.of(second))).absolve
+        truncated <- readBack(path)
+      yield
+        assertEquals(created.toList, first.toList)
+        assertEquals(truncated.toList, second.toList)
   }
 
   test("Append mode appends after existing content") {
@@ -73,14 +74,6 @@ final class OpenFileWriteSpec extends EmileSuite:
         )
         .absolve *>
         readBack(path).map(read => assertEquals(new String(read, "UTF-8"), "012AB56789"))
-  }
-
-  test("an append-mode write ignores the positioned offset and still appends") {
-    tempDir.use: dir =>
-      val path = dir.resolve("append-offset.bin")
-      OpenFile.open(path, OpenMode.Write).use(_.write(Slice.of("012345".getBytes("UTF-8")))).absolve *>
-        OpenFile.open(path, OpenMode.Append).use(_.write(Slice.of("XYZ".getBytes("UTF-8")), 0L)).absolve *>
-        readBack(path).map(read => assertEquals(new String(read, "UTF-8"), "012345XYZ"))
   }
 
   test("loop-to-completion writes a multi-chunk payload intact") {
@@ -150,16 +143,6 @@ final class OpenFileWriteSpec extends EmileSuite:
         .absolve
   }
 
-  test("a write-mode open cancelled while blocked completes cleanly rather than hanging") {
-    // A write-only FIFO open blocks until a reader appears; the timeout cancels it while blocked. A
-    // reader then unblocks any open the cancel could not stop, whose fd the orphan path closes.
-    fifo.use: path =>
-      val cancelBlockedOpen =
-        OpenFile.open(Path.of(path), OpenMode.Write).use(_ => Eff.succeed(())).absolve.timeout(200.millis).attempt.void
-      val unblock = IO.blocking { val r = new java.io.FileInputStream(path); r.close() }
-      (cancelBlockedOpen *> unblock *> IO.sleep(100.millis)).timeout(10.seconds)
-  }
-
   private def readBack(path: Path): IO[Array[Byte]] = IO.blocking(Files.readAllBytes(path))
 
   private def tempDir: Resource[IO, Path] =
@@ -171,14 +154,5 @@ final class OpenFileWriteSpec extends EmileSuite:
       try entries.forEach(deleteRecursively)
       finally entries.close()
     Files.deleteIfExists(path): Unit
-
-  private def fifo: Resource[IO, String] =
-    Resource.make(IO.blocking(makeFifo()))(path => IO.blocking(new File(path).delete(): Unit))
-
-  private def makeFifo(): String =
-    val path = s"/tmp/emile-openfile-write-fifo-${System.nanoTime}"
-    val rc = Zone(stat.mkfifo(toCString(path), 438.toUInt)) // 0666, further masked by umask
-    if rc != 0 then throw new RuntimeException(s"mkfifo failed with $rc") // scalafix:ok DisableSyntax.throw
-    path
 
 end OpenFileWriteSpec

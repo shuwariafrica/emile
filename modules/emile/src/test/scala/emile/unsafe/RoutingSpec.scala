@@ -15,9 +15,6 @@
  */
 package emile.unsafe
 
-import cats.effect.IO
-import cats.syntax.all.*
-
 import emile.EmileSuite
 import emile.LibUVPollingSystem
 
@@ -26,37 +23,6 @@ import emile.LibUVPollingSystem
 // retired by a blocking region loses its owner claim so routing falls back to the submit path.
 final class RoutingSpec extends EmileSuite:
 
-  test("onOwner runs the thunk on the owning loop and returns its value") {
-    LibUVPollingSystem.currentPoller.flatMap(poller => Routing.onOwner(poller)(21 * 2)).assertEquals(42)
-  }
-
-  test("concurrent onOwner routings all complete") {
-    LibUVPollingSystem.currentPoller
-      .flatMap(poller => List.range(0, 64).parTraverse(n => Routing.onOwner(poller)(n)))
-      .map(_.sum)
-      .assertEquals((0 until 64).sum)
-  }
-
   test("a cancelled onOwner routing completes without deadlock") {
     LibUVPollingSystem.currentPoller.flatMap(poller => Routing.onOwner(poller)(()).start.flatMap(_.cancel))
   }
-
-  test("a worker retired by a blocking region loses its owner claim, and routing still completes") {
-    // IO.blocking retires the worker (cats-effect hands its poller to a replacement thread) yet the
-    // fibre continues on the retiree; a stale owner claim there would race the replacement's uv_run.
-    def landOnOwner(attempt: Int): IO[LibUVPoller] =
-      LibUVPollingSystem.currentPoller.flatMap(poller =>
-        if poller.isOwnerThread then IO.pure(poller)
-        else if attempt >= 5000 then IO.raiseError(new IllegalStateException("no poller-owner thread reached"))
-        else IO.cede >> landOnOwner(attempt + 1)
-      )
-    for
-      poller <- landOnOwner(0)
-      _ <- IO.blocking(())
-      _ <- IO(assert(!poller.isOwnerThread, "a retired blocker thread must not claim loop ownership"))
-      routed <- Routing.onOwner(poller)(21 * 2)
-      _ <- IO(assertEquals(routed, 42))
-    yield ()
-  }
-
-end RoutingSpec

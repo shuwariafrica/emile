@@ -20,6 +20,7 @@ import scala.scalanative.posix.unistd
 import scala.scalanative.unsafe.*
 import scala.scalanative.unsigned.*
 
+import boilerplate.EnumSet
 import boilerplate.effect.Eff
 import cats.effect.IO
 import cats.effect.Resource
@@ -30,7 +31,7 @@ final class FDPollSpec extends EmileSuite:
 
   test("await fires Readable when the pipe becomes readable") {
     pipeResource.use: (readFd, writeFd) =>
-      val poll = FDPoll.watch(readFd, Set(FDEvent.Readable)).use(_.await).absolve
+      val poll = FDPoll.watch(readFd, EnumSet(FDEvent.Readable)).use(_.await).absolve
       val write = IO.sleep(100.millis) *> IO(writeByte(writeFd))
       poll.both(write).timeout(5.seconds).map((events, _) => assert(events.contains(FDEvent.Readable)))
   }
@@ -39,7 +40,7 @@ final class FDPollSpec extends EmileSuite:
     pipeResource.use: (readFd, writeFd) =>
       // The byte is never read, so the pipe stays readable; each re-armed poll fires again, so one
       // write yields three deliveries only if the stream re-arms across them.
-      val events = FDPoll.watch(readFd, Set(FDEvent.Readable)).use(_.awaits.take(3).compile.toList).absolve
+      val events = FDPoll.watch(readFd, EnumSet(FDEvent.Readable)).use(_.awaits.take(3).compile.toList).absolve
       val write = IO.sleep(100.millis) *> IO(writeByte(writeFd))
       events
         .both(write)
@@ -50,26 +51,26 @@ final class FDPollSpec extends EmileSuite:
   test("an await parked when the watcher releases is completed rather than left waiting") {
     pipeResource.use: (readFd, _) =>
       FDPoll
-        .watch(readFd, Set(FDEvent.Readable))
+        .watch(readFd, EnumSet(FDEvent.Readable))
         .use(poll => poll.await.either.absolve.start.flatMap(fibre => IO.sleep(200.millis).as(fibre)))
         .absolve
         .flatMap(fibre => fibre.joinWithNever.timeout(10.seconds))
-        .map(outcome => assertEquals(outcome, Left(EmileError.IO.AlreadyClosed): Either[EmileError.IO, Set[FDEvent]]))
+        .map(outcome => assertEquals(outcome, Left(EmileError.IO.AlreadyClosed): Either[EmileError.IO, EnumSet[FDEvent]]))
   }
 
   test("await on a released watcher is a typed AlreadyClosed, not a use-after-free") {
     pipeResource.use: (readFd, _) =>
       (for
-        leaked <- FDPoll.watch(readFd, Set(FDEvent.Readable)).use(poll => Eff.succeed(poll)).absolve
+        leaked <- FDPoll.watch(readFd, EnumSet(FDEvent.Readable)).use(poll => Eff.succeed(poll)).absolve
         result <- leaked.await.either.absolve
-      yield assertEquals(result, Left(EmileError.IO.AlreadyClosed): Either[EmileError.IO, Set[FDEvent]]))
+      yield assertEquals(result, Left(EmileError.IO.AlreadyClosed): Either[EmileError.IO, EnumSet[FDEvent]]))
         .timeout(5.seconds)
   }
 
   test("a second concurrent await fails fast with ConflictingOperation") {
     pipeResource.use: (readFd, _) =>
       FDPoll
-        .watch(readFd, Set(FDEvent.Readable))
+        .watch(readFd, EnumSet(FDEvent.Readable))
         .use(poll =>
           for
             // The pipe is never written, so the first await arms and blocks; the second conflicts.

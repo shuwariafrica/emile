@@ -99,6 +99,9 @@ object TCP:
     )
 
   private[emile] def bindAcquire(address: SocketAddress[IpAddress], options: TCPOptions): Eff[EmileError.Bind, TCPServer] =
+    SockAddr.check(address).fold(detail => Eff.fail(EmileError.Bind.InvalidAddress(detail)), _ => bindChecked(address, options))
+
+  private def bindChecked(address: SocketAddress[IpAddress], options: TCPOptions): Eff[EmileError.Bind, TCPServer] =
     Eff.attempt(
       for
         poller <- LibUVPollingSystem.currentPoller
@@ -110,6 +113,9 @@ object TCP:
     )
 
   private def connectRaw(address: SocketAddress[IpAddress]): Eff[EmileError.Connect, TCPSocket] =
+    SockAddr.check(address).fold(detail => Eff.fail(EmileError.Connect.InvalidAddress(detail)), _ => connectChecked(address))
+
+  private def connectChecked(address: SocketAddress[IpAddress]): Eff[EmileError.Connect, TCPSocket] =
     Eff.attempt(
       for
         poller <- LibUVPollingSystem.currentPoller
@@ -191,8 +197,8 @@ object TCP:
   private def withSockaddr(address: Matchable)(use: Ptr[Byte] => CInt): CInt =
     val sockaddr = stdlib.calloc(1.toCSize, SockAddr.storageSize.toCSize)
     if sockaddr == null then throw new OutOfMemoryError("emile: sockaddr allocation failed")
-    SockAddr.write(address.asInstanceOf[SocketAddress[IpAddress]], sockaddr)
-    val rc = use(sockaddr)
+    // bindAcquire and connectRaw refused an address `write` would before reaching here.
+    val rc = SockAddr.write(address.asInstanceOf[SocketAddress[IpAddress]], sockaddr).fold(_ => ErrorCode.EINVAL.value, _ => use(sockaddr))
     stdlib.free(sockaddr)
     rc
 

@@ -15,6 +15,8 @@
  */
 package emile.unsafe
 
+import scala.annotation.internal.sharable
+
 import cats.effect.unsafe.IORuntime
 import cats.effect.unsafe.IORuntimeBuilder
 import cats.effect.unsafe.IORuntimeConfig
@@ -31,13 +33,12 @@ abstract class StressSuite extends CatsEffectSuite:
 
 // Holds the shared aggressive-auto-cede libuv IORuntime for
 // StressSuite.
-@scala.annotation.internal.sharable
 object StressSuite:
 
   // Forced to the minimum `cancelationCheckThreshold` / `autoYieldThreshold` (`2`) so auto-cede
-  // fires on nearly every runloop step. Shared across every StressSuite; a shutdown hook
-  // releases it.
-  lazy val AggressiveRuntime: IORuntime =
+  // fires on nearly every runloop step. Shared across every StressSuite, and synchronises its own
+  // state; a shutdown hook releases it.
+  @sharable lazy val AggressiveRuntime: IORuntime =
     val rt = IORuntimeBuilder()
       .setPollingSystem(LibUVPollingSystem(LoopConfig.default))
       // Load-bearing: at the default thresholds the affinity defect cannot reproduce and AffinitySpec
@@ -46,4 +47,3 @@ object StressSuite:
       .build()
     java.lang.Runtime.getRuntime.addShutdownHook(new Thread(() => rt.shutdown(), "emile-stress-shutdown"))
     rt
-end StressSuite

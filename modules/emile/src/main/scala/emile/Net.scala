@@ -44,27 +44,21 @@ object Net:
     else
       val base = !addresses
       val n = !count
+      // libuv picks the addresses (on an interface up and running); each link is read by the platform,
+      // since libuv copies six octets whatever the link reports.
+      val links = NetPlatform.links()
       // Copy every field into owned values before freeing the single block libuv returned.
-      val result = (0 until n).iterator.flatMap(i => readInterface(base + i)).toList
+      val result = (0 until n).iterator.flatMap(i => readInterface(base + i, links)).toList
       LibUV.uv_free_interface_addresses(base, n)
       Right(result)
 
-  private def readInterface(entry: Ptr[LibUV.IfAddr]): Option[InterfaceAddress] =
+  private def readInterface(entry: Ptr[LibUV.IfAddr], links: Map[String, Option[LinkAddress]]): Option[InterfaceAddress] =
     for
       address <- SockAddr.readIp(entry.at5.asInstanceOf[Ptr[Byte]])
       netmask <- SockAddr.readIp(entry.at6.asInstanceOf[Ptr[Byte]])
-    yield InterfaceAddress(
-      name = fromCString(entry._1),
-      mac = macOf(entry.at2.asInstanceOf[Ptr[Byte]]),
-      internal = entry._4 != 0,
-      address = address,
-      netmask = netmask
-    )
-
-  // The 6-byte hardware address as colon-separated hex; all-zero (a loopback, say) means none.
-  private def macOf(phys: Ptr[Byte]): Option[String] =
-    if (0 until 6).forall(i => phys(i) == 0.toByte) then None
-    else Some((0 until 6).map(i => f"${phys(i) & 0xff}%02x").mkString(":"))
+    yield
+      val name = fromCString(entry._1)
+      InterfaceAddress(name = name, link = links.getOrElse(name, None), internal = entry._4 != 0, address = address, netmask = netmask)
 
   // scalafix:on DisableSyntax
 

@@ -19,6 +19,7 @@ import scala.scalanative.posix.sys.stat
 import scala.scalanative.posix.unistd
 import scala.scalanative.unsafe.stackalloc
 
+import boilerplate.EnumSet
 import boilerplate.effect.EffResource
 import cats.effect.IO
 
@@ -30,13 +31,13 @@ private[emile] object FDPollPlatform:
     * open for the resource's lifetime and closes it afterwards. The handle is created on - and
     * closed back on - the loop of the worker the resource is acquired on.
     */
-  def watch(fd: Int, events: Set[FDEvent]): EffResource[EmileError.IO, FDPoll] =
+  def watch(fd: Int, events: EnumSet[FDEvent]): EffResource[EmileError.IO, FDPoll] =
     EffResource.make[EmileError.IO, FDPoll](FDPoll.open(fd, events, owned = false))(FDPoll.release)
 
   /** As [[watch]], but ADOPTING the descriptor: emile closes it when the resource releases, after
     * the poll handle's own close has completed. The caller must not close it itself.
     */
-  def adopt(fd: Int, events: Set[FDEvent]): EffResource[EmileError.IO, FDPoll] =
+  def adopt(fd: Int, events: EnumSet[FDEvent]): EffResource[EmileError.IO, FDPoll] =
     EffResource.make[EmileError.IO, FDPoll](FDPoll.open(fd, events, owned = true))(FDPoll.release)
 
   // Closes an adopted descriptor; a borrowed watcher carries None and this is a no-op.

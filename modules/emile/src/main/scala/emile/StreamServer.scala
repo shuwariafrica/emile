@@ -30,10 +30,11 @@ import cats.effect.std.Supervisor
 import cats.effect.std.unsafe.UnboundedQueue
 import fs2.Stream
 
-import emile.unsafe.CallbackBridge
+import emile.unsafe.Callback
 import emile.unsafe.LibUV
 import emile.unsafe.LibUVPoller
 import emile.unsafe.LiveHandle
+import emile.unsafe.Poller
 import emile.unsafe.Routing
 
 final private[emile] class StreamServerState(
@@ -42,7 +43,9 @@ final private[emile] class StreamServerState(
   val bindFacts: Matchable,
   val connections: UnboundedQueue[IO, Either[EmileError.IO, Unit]],
   val acceptor: StreamServer.Acceptor
-)
+) extends Callback:
+  // A connection callback whose body threw: the accept that takes this signal fails with the defect.
+  def fault(t: Throwable): Unit = connections.unsafeOffer(Left(EmileError.IO.Unexpected(t)))
 
 /** A listening stream server, parameterised by its [[SocketKind]] - the shared accept surface of
   * TCP and [[IPC$ IPC]] (Unix-domain / named-pipe) listeners. Covariant in `K`, so a [[TCPServer]]
@@ -147,8 +150,8 @@ object StreamServer:
 
   end extension
 
-  // Build the server state of kind `K` and store it in the listen handle's `data` slot so `connectionCb`
-  // can recover it. Storing here, inside the companion, avoids an opaque-type cast at the call site.
+  // Build the server state of kind `K` and register it for the listen handle so `connectionCb` finds it.
+  // Storing here, inside the companion, avoids an opaque-type cast at the call site.
   private[emile] def construct[K <: SocketKind](
     handle: Ptr[Byte],
     poller: LibUVPoller,
@@ -158,14 +161,13 @@ object StreamServer:
     acceptor: Acceptor
   ): StreamServer[K] =
     val state = new StreamServerState(LiveHandle(poller, handle), address, facts, connections, acceptor)
-    CallbackBridge.store(poller, handle, state)
+    Poller.store(poller, handle, state)
     state
 
   // Release the listener through `LiveHandle`: mark it closed - so a racing accept
   // yields a typed `EmileError.IO.AlreadyClosed` rather than touching a freed handle - then `uv_close` it.
-  // The close stores its own completion over the handle's `data` slot and runs in one owner-thread step,
-  // which stops any further `connection_cb`; a separate pre-clear would instead open a window where a
-  // `connection_cb` reads a nulled slot and dereferences it across the C ABI.
+  // The close releases the state's token and stores its own completion in one owner-thread step, which
+  // stops any further `connection_cb`.
   private[emile] def release(server: AnyServer): IO[Unit] =
     LiveHandle.closeOnOwner(server.live)(_ => server.connections.unsafeOffer(closedSignal))
 
@@ -173,9 +175,12 @@ object StreamServer:
   // Linux load-sheds accept failures itself and only ever calls this with status 0; the negative-status
   // branch carries the accept errors other platforms deliver here.
   private[emile] val connectionCb: LibUV.ConnectionCB = (handle: Ptr[Byte], status: CInt) =>
-    val state = CallbackBridge.load[StreamServerState](handle)
-    val signal: Either[EmileError.IO, Unit] = if status < 0 then Left(IOMapping.fromCode(ErrorCode(status))) else Right(())
-    state.connections.unsafeOffer(signal)
+    Poller.enter(handle)(()) {
+      case state: StreamServerState =>
+        val signal: Either[EmileError.IO, Unit] = if status < 0 then Left(IOMapping.fromCode(ErrorCode(status))) else Right(())
+        state.connections.unsafeOffer(signal)
+      case _ => ()
+    }
 
   // The wait is cancelable, but the take -> uv_accept transition is not: a cancel that has consumed a
   // connection signal must still run uv_accept, or the accepted fd is stranded and the listener stalls.
@@ -343,7 +348,7 @@ object StreamServer:
       end if
   end performAcceptRaw
 
-  private val freeHandleCb: LibUV.CloseCB = (handle: Ptr[Byte]) => stdlib.free(handle)
+  private val freeHandleCb: LibUV.CloseCB = Routing.freeHandleCb
 
   // scalafix:on DisableSyntax
 

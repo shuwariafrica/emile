@@ -47,30 +47,25 @@ jobs:
             runtime: "musl"
             runner: ubuntu-26.04
             dockerImage: shuwariafrica/alpine-jdk:25
-          # Non-blocking until an aarch64 run shows musl green there, as x86_64 runs have.
           - link: dynamic
             family: linux
             arch: aarch64
             runtime: "musl"
             runner: ubuntu-26.04-arm
             dockerImage: shuwariafrica/alpine-jdk:25
-            continueOnError: true
           - link: static
             family: linux
             arch: x86_64
             runtime: "musl"
             runner: ubuntu-26.04
             dockerImage: shuwariafrica/alpine-jdk:25
-          # Non-blocking until an aarch64 run shows musl green there, as x86_64 runs have.
           - link: static
             family: linux
             arch: aarch64
             runtime: "musl"
             runner: ubuntu-26.04-arm
             dockerImage: shuwariafrica/alpine-jdk:25
-            continueOnError: true
     runs-on: ${{ matrix.runner }}
-    continue-on-error: ${{ matrix.continueOnError == true }}
     env:
       DOCKER_IMAGE: ${{ matrix.dockerImage }}
       EMILE_STATIC_LINK: ${{ matrix.link == 'static' && 'true' || 'false' }}
@@ -118,6 +113,37 @@ jobs:
             echo "$file_out" | grep -q 'statically linked'
             echo "$ldd_out" | grep -q 'not a dynamic executable'
           done
+
+  test_libuv_floor:
+    name: "linux / x86_64 / glibc / tests / libuv 1.51"
+    runs-on: ubuntu-26.04
+    container: shuwariafrica/el10-jdk:25@sha256:8d89022ed9a9ad7984b35341c638a236e4037470f2bda3dd4faff8731d5c9e6c
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set up Coursier cache
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: coursier/cache-action@ee0650f98295f27a505e4bfd284c9bfaa913a465 # v9.0.1
+      # emile's floor is 1.51.0, so the image's newer libuv is replaced, headers and library both, by
+      # 1.51.0 built from its release tag. The image's cmake runs on the image's libuv, so 1.51.0's files
+      # replace the image's before its packages leave the rpm database.
+      - name: Install libuv 1.51.0 in place of the image's
+        run: |
+          git clone --quiet --depth 1 --branch v1.51.0 https://github.com/libuv/libuv.git /tmp/libuv
+          test "$(git -C /tmp/libuv rev-parse HEAD)" = 5152db2cbfeb5582e9c27c5ea1dba2cd9e10759b
+          cmake -S /tmp/libuv -B /tmp/libuv/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr \
+            -DCMAKE_INSTALL_LIBDIR=lib64 -DLIBUV_BUILD_TESTS=OFF
+          cmake --build /tmp/libuv/build --parallel "$(nproc)"
+          rm -rf /usr/include/uv /usr/include/uv.h
+          cmake --install /tmp/libuv/build
+          rpm -e --nodeps --justdb libuv-static libuv-devel libuv
+          ldconfig
+          test "$(pkg-config --modversion libuv)" = 1.51.0
+      - name: Run tests
+        run: timeout -k 30s 25m sbt --server -batch "Test/testOnly *"
 
   static-analysis:
     name: analyse
@@ -266,15 +292,9 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Mint Release Bot Token
-        id: release-bot
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
-        with:
-          app-id: ${{ secrets.RELEASE_BOT_APP_ID }}
-          private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
       - name: Publish GitHub Release
         env:
-          GH_TOKEN: ${{ steps.release-bot.outputs.token }}
+          GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail

@@ -78,6 +78,8 @@ object SignalNumber extends OpaqueType[SignalNumber, Int], OpaqueType.Eq[SignalN
 
   def unwrap(value: SignalNumber): Int = value
 
+  extension (a: SignalNumber) def value: Int = a
+
   protected inline def validate(value: Int): Either[Error, Int] =
     if value > 0 && value <= MaxValue then Right(value)
     else Left(ValueCodec.Invalid(s"signal number must be in 1..$MaxValue"))

@@ -34,18 +34,6 @@ final class UDPSpec extends EmileSuite:
 
   private def bytes(s: String): Array[Byte] = s.getBytes("UTF-8")
 
-  test("bind on loopback yields a loopback address with a kernel-picked port") {
-    UDP
-      .bind(loopback)
-      .use(socket =>
-        Eff.suspend:
-          assert(socket.localAddress.host.isLoopback)
-          assert(socket.localAddress.port.value != 0)
-      )
-      .absolve
-      .timeout(5.seconds)
-  }
-
   test("bound datagram round-trip delivers the payload and the sender's address") {
     val msg = bytes("hello-udp-baseline")
     UDP

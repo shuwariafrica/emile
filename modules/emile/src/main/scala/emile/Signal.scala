@@ -24,7 +24,6 @@ import fs2.Stream
   * concurrent watches of the same signal never race; when the last subscriber for a signal leaves,
   * the handler is removed and the signal's prior disposition restored.
   */
-@scala.annotation.internal.sharable
 object Signal:
 
   /** A stream emitting `Unit` on each delivery of `signum` to the process.

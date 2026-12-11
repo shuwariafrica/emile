@@ -117,7 +117,7 @@ object Emile:
     * exception. Create it on the thread that initialised the Scala Native runtime. Shut it down
     * with `IORuntime.shutdown()`, from any thread the runtime created or registered. And never
     * enter Scala from a thread the runtime did not create: a foreign thread must cross into the
-    * process through C alone - which is what [[Inbox]] exists to make possible.
+    * process through C alone - which is what [[CInbox]] exists to make possible.
     */
   def unsafeRuntime(): IORuntime = unsafeRuntime(LoopConfig.default)
 

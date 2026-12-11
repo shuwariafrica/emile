@@ -22,12 +22,12 @@ import scala.scalanative.unsafe.CInt
 import scala.scalanative.unsafe.CString
 import scala.scalanative.unsafe.CUnsignedInt
 import scala.scalanative.unsafe.Ptr
-import scala.scalanative.unsafe.Zone
 import scala.scalanative.unsafe.fromCString
 import scala.scalanative.unsafe.sizeof
-import scala.scalanative.unsafe.toCString
 import scala.scalanative.unsigned.*
 
+import boilerplate.CText
+import boilerplate.EnumSet
 import boilerplate.effect.Eff
 import boilerplate.effect.EffResource
 import boilerplate.stream.EffStream
@@ -35,23 +35,32 @@ import cats.effect.IO
 import cats.effect.std.unsafe.UnboundedQueue
 import fs2.Stream
 
-import emile.unsafe.CallbackBridge
+import emile.unsafe.Callback
 import emile.unsafe.LibUV
 import emile.unsafe.LibUVPoller
+import emile.unsafe.Poller
+import emile.unsafe.RequestCompletion
 import emile.unsafe.Routing
 
 /** The kind of change reported on a watched path: `Renamed` for an entry created, deleted, moved,
   * or renamed; `Changed` for an entry's contents or attributes (the platform reports nothing
   * finer).
   */
-enum FSChange derives CanEqual:
+enum FSChange derives CanEqual, EnumSet.Cases:
   case Renamed, Changed
+
+/** libuv's change bits for [[FSChange]]. */
+object FSChange:
+  given mask: EnumSet.Mask[FSChange] = EnumSet.Mask {
+    case Renamed => LibUV.UV_RENAME.toLong
+    case Changed => LibUV.UV_CHANGE.toLong
+  }
 
 /** A filesystem change: the kinds of change in one notification, and the affected entry's name
   * relative to the watched path when the platform supplies one (absent when it does not, e.g. for a
   * watched file reported without a name, or from [[FS$ FS]].poll).
   */
-final case class FSEvent(changes: Set[FSChange], filename: Option[String]) derives CanEqual
+final case class FSEvent(changes: EnumSet[FSChange], filename: Option[String]) derives CanEqual
 
 final private class FSState(
   val handle: Ptr[Byte],
@@ -59,9 +68,14 @@ final private class FSState(
   val eventsQueue: UnboundedQueue[IO, Either[EmileError.IO, FSEvent]],
   val changesQueue: UnboundedQueue[IO, Either[EmileError.IO, Unit]],
   val watchCaps: WatchCaps
-):
+) extends Callback:
   // Single-consumer guards: events and changes each drain one queue, so two concurrent consumers would
   // split the stream between them. Owner-confined - set and cleared only inside Routing.onOwner.
+  // A watch callback whose body threw ends both views with the defect, as a watch error does.
+  def fault(t: Throwable): Unit =
+    eventsQueue.unsafeOffer(Left(EmileError.IO.Unexpected(t)))
+    changesQueue.unsafeOffer(Left(EmileError.IO.Unexpected(t)))
+
   var eventsActive: Boolean = false // scalafix:ok DisableSyntax.var
   var changesActive: Boolean = false // scalafix:ok DisableSyntax.var
   // Coalescing latch for changes: the callback offers a pulse only when none is outstanding, and the
@@ -101,8 +115,8 @@ object FS:
     */
   def watch(path: Path): EffResource[EmileError.IO, FS] =
     EffResource.make[EmileError.IO, FS](
-      acquire(LibUV.UV_FS_EVENT)((poller, handle) => LibUV.uv_fs_event_init(poller.loop, handle))((_, handle) =>
-        Zone(LibUV.uv_fs_event_start(handle, fsEventCb, toCString(path.toString), 0.toUInt))
+      acquire(path)(LibUV.UV_FS_EVENT)((poller, handle) => LibUV.uv_fs_event_init(poller.loop, handle))((handle, text) =>
+        LibUV.uv_fs_event_start(handle, fsEventCb, text, 0.toUInt)
       )(FSPlatform.watchCaps)
     )(release)
 
@@ -117,8 +131,8 @@ object FS:
     */
   def poll(path: Path, interval: FiniteDuration): EffResource[EmileError.IO, FS] =
     EffResource.make[EmileError.IO, FS](
-      acquire(LibUV.UV_FS_POLL)((poller, handle) => LibUV.uv_fs_poll_init(poller.loop, handle))((_, handle) =>
-        Zone(LibUV.uv_fs_poll_start(handle, fsPollCb, toCString(path.toString), intervalMillis(interval)))
+      acquire(path)(LibUV.UV_FS_POLL)((poller, handle) => LibUV.uv_fs_poll_init(poller.loop, handle))((handle, text) =>
+        LibUV.uv_fs_poll_start(handle, fsPollCb, text, intervalMillis(interval))
       )(_ => pollCaps)
     )(release)
 
@@ -161,28 +175,25 @@ object FS:
 
   /** The full [[FileStatus]] of `path`, following a final symbolic link (`stat`). */
   def stat(path: Path): Eff[EmileError.IO, FileStatus] =
-    pathOp(statusResult)((poller, req) => Zone(LibUV.uv_fs_stat(poller.loop, req, toCString(path.toString), fsDeliveryCb)))
+    pathOp(statusResult)(path)((poller, req, text) => LibUV.uv_fs_stat(poller.loop, req, text, fsDeliveryCb))
 
   /** The full [[FileStatus]] of `path` itself, not following a final symbolic link (`lstat`). */
   def lstat(path: Path): Eff[EmileError.IO, FileStatus] =
-    pathOp(statusResult)((poller, req) => Zone(LibUV.uv_fs_lstat(poller.loop, req, toCString(path.toString), fsDeliveryCb)))
+    pathOp(statusResult)(path)((poller, req, text) => LibUV.uv_fs_lstat(poller.loop, req, text, fsDeliveryCb))
 
   /** The [[FileSystemInfo]] of the filesystem holding `path` (`statfs`). */
-  def statfs(path: Path): Eff[EmileError.IO, FileSystemInfo] =
-    pathOp(statfsResult)((poller, req) => Zone(LibUV.uv_fs_statfs(poller.loop, req, toCString(path.toString), fsDeliveryCb)))
+  def statfs(path: Path): Eff[EmileError.IO, FileSystemInfo] = FSPlatform.statfsOf(path)
 
   /** The canonical absolute form of `path`, resolving every symbolic link (`realpath`). */
   def realpath(path: Path): Eff[EmileError.IO, Path] =
-    pathOp(pathResult)((poller, req) => Zone(LibUV.uv_fs_realpath(poller.loop, req, toCString(path.toString), fsDeliveryCb)))
+    pathOp(pathResult)(path)((poller, req, text) => LibUV.uv_fs_realpath(poller.loop, req, text, fsDeliveryCb))
 
   /** Whether `path` is accessible to the calling process for `mode` - `false` also for a path that
     * does not exist or is not permitted, so the everyday question answers without an exception; any
     * other failure stays typed.
     */
   def access(path: Path, mode: FileAccess): Eff[EmileError.IO, Boolean] =
-    pathOp(accessResult)((poller, req) =>
-      Zone(LibUV.uv_fs_access(poller.loop, req, toCString(path.toString), FileAccess.mode(mode), fsDeliveryCb))
-    )
+    pathOp(accessResult)(path)((poller, req, text) => LibUV.uv_fs_access(poller.loop, req, text, FileAccess.mode(mode), fsDeliveryCb))
 
   /** Whether `path` exists - the [[access]] existence check. */
   def exists(path: Path): Eff[EmileError.IO, Boolean] = access(path, FileAccess.Exists)
@@ -191,56 +202,46 @@ object FS:
     * explicitly, to now, or left unchanged independently.
     */
   def setTimes(path: Path, atime: SetTime, mtime: SetTime): Eff[EmileError.IO, Unit] =
-    pathOp(unitResult)((poller, req) =>
-      Zone(
-        LibUV.uv_fs_utime(poller.loop, req, toCString(path.toString), SetTime.toDouble(atime), SetTime.toDouble(mtime), fsDeliveryCb)
-      )
+    pathOp(unitResult)(path)((poller, req, text) =>
+      LibUV.uv_fs_utime(poller.loop, req, text, SetTime.toDouble(atime), SetTime.toDouble(mtime), fsDeliveryCb)
     )
 
   /** Removes the file or symbolic link `path` (`unlink`); a directory fails with
     * [[EmileError.IO.IsADirectory]] - use [[rmdir]].
     */
   def unlink(path: Path): Eff[EmileError.IO, Unit] =
-    pathOp(unitResult)((poller, req) => Zone(LibUV.uv_fs_unlink(poller.loop, req, toCString(path.toString), fsDeliveryCb)))
+    pathOp(unitResult)(path)((poller, req, text) => LibUV.uv_fs_unlink(poller.loop, req, text, fsDeliveryCb))
 
   /** Renames `from` to `to` (`rename`), replacing an existing `to` atomically. */
   def rename(from: Path, to: Path): Eff[EmileError.IO, Unit] =
-    pathOp(unitResult)((poller, req) =>
-      Zone(LibUV.uv_fs_rename(poller.loop, req, toCString(from.toString), toCString(to.toString), fsDeliveryCb))
-    )
+    pathsOp(unitResult)(from, to)((poller, req, a, b) => LibUV.uv_fs_rename(poller.loop, req, a, b, fsDeliveryCb))
 
   /** Copies `from` to `to`, overwriting an existing `to` with a plain byte copy. */
   def copy(from: Path, to: Path): Eff[EmileError.IO, Unit] = copyWith(from, to, 0)
 
   /** Creates a hard link `to` referring to the same inode as `from` (`link`). */
   def link(from: Path, to: Path): Eff[EmileError.IO, Unit] =
-    pathOp(unitResult)((poller, req) =>
-      Zone(LibUV.uv_fs_link(poller.loop, req, toCString(from.toString), toCString(to.toString), fsDeliveryCb))
-    )
+    pathsOp(unitResult)(from, to)((poller, req, a, b) => LibUV.uv_fs_link(poller.loop, req, a, b, fsDeliveryCb))
 
   /** Creates a symbolic link at `linkPath` pointing to `target` (`symlink`); `target` is stored
     * verbatim, so a relative target resolves against `linkPath`'s directory.
     */
   def symlink(target: Path, linkPath: Path): Eff[EmileError.IO, Unit] =
-    pathOp(unitResult)((poller, req) =>
-      Zone(LibUV.uv_fs_symlink(poller.loop, req, toCString(target.toString), toCString(linkPath.toString), 0, fsDeliveryCb))
-    )
+    pathsOp(unitResult)(target, linkPath)((poller, req, a, b) => LibUV.uv_fs_symlink(poller.loop, req, a, b, 0, fsDeliveryCb))
 
   /** The target a symbolic link `path` points to, verbatim as stored (`readlink`). */
   def readlink(path: Path): Eff[EmileError.IO, Path] =
-    pathOp(pathResult)((poller, req) => Zone(LibUV.uv_fs_readlink(poller.loop, req, toCString(path.toString), fsDeliveryCb)))
+    pathOp(pathResult)(path)((poller, req, text) => LibUV.uv_fs_readlink(poller.loop, req, text, fsDeliveryCb))
 
   /** Creates directory `path` with permission `0777` (masked by the process umask). */
   def mkdir(path: Path): Eff[EmileError.IO, Unit] =
-    pathOp(unitResult)((poller, req) =>
-      Zone(LibUV.uv_fs_mkdir(poller.loop, req, toCString(path.toString), DefaultDirPermissions, fsDeliveryCb))
-    )
+    pathOp(unitResult)(path)((poller, req, text) => LibUV.uv_fs_mkdir(poller.loop, req, text, DefaultDirPermissions, fsDeliveryCb))
 
   /** Removes the empty directory `path` (`rmdir`); a non-empty one fails with
     * [[EmileError.IO.DirectoryNotEmpty]].
     */
   def rmdir(path: Path): Eff[EmileError.IO, Unit] =
-    pathOp(unitResult)((poller, req) => Zone(LibUV.uv_fs_rmdir(poller.loop, req, toCString(path.toString), fsDeliveryCb)))
+    pathOp(unitResult)(path)((poller, req, text) => LibUV.uv_fs_rmdir(poller.loop, req, text, fsDeliveryCb))
 
   /** Streams the entries of directory `path` - the entry name relative to `path` and its
     * [[DirEntryKind]] - over `opendir`/`readdir`/`closedir`, one bounded batch at a time, so a
@@ -260,12 +261,13 @@ object FS:
     * write-temp-then-rename beyond the effect's scope.
     */
   def tempDirectory(template: String): Eff[EmileError.IO, Path] =
-    Eff.attempt(
-      LibUVPollingSystem.currentPoller.flatMap(poller =>
-        fsRequest(poller, noBuffer)(req => Zone(LibUV.uv_fs_mkdtemp(poller.loop, req, toCString(template), fsDeliveryCb)))(pathAtResult)
-      ),
-      EmileError.IO.Unexpected(_)
-    )
+    withText("template", template): text =>
+      Eff.attempt(
+        LibUVPollingSystem.currentPoller.flatMap(poller =>
+          fsRequest(poller, text)(req => LibUV.uv_fs_mkdtemp(poller.loop, req, text.unsafePtr, fsDeliveryCb))(pathAtResult)
+        ),
+        EmileError.IO.Unexpected(_)
+      )
 
   /** Creates a uniquely named temporary file from `template` (as [[tempDirectory]], via `mkstemp`)
     * and yields a [[TempFile]] - its path and an [[OpenFile]] on the descriptor. The descriptor is
@@ -278,7 +280,7 @@ object FS:
   // the caller-owned dirents block for the readdir protocol.
   // scalafix:off DisableSyntax
 
-  private val noBuffer: AnyRef = new Object
+  private val noBuffer: Any = new Object
 
   // The permission a one-argument mkdir uses (0777 octal), before the process umask is applied.
   private inline val DefaultDirPermissions = 0x1ff
@@ -287,50 +289,71 @@ object FS:
   private inline val ListBatchSize = 64
 
   // Runs a path operation: acquire the current poller, submit on its loop, and deliver the typed
-  // result. The Zone-allocated path CString need only survive the submit (libuv copies it for async).
-  private def pathOp[A](interpret: Ptr[Byte] => Either[EmileError.IO, A])(submit: (LibUVPoller, Ptr[Byte]) => Int): Eff[EmileError.IO, A] =
-    Eff.attempt(
-      LibUVPollingSystem.currentPoller.flatMap(poller => fsRequest(poller, noBuffer)(req => submit(poller, req))(interpret)),
-      EmileError.IO.Unexpected(_)
-    )
+  // result. The path crosses into C through CTexts, refused before any call if C would read other
+  // text than it holds; the request keeps it reachable, though libuv copies it at submission.
+  private def pathOp[A](interpret: Ptr[Byte] => Either[EmileError.IO, A])(path: Path)(
+    submit: (LibUVPoller, Ptr[Byte], CString) => Int): Eff[EmileError.IO, A] =
+    CTexts.path(path) match
+      case Left(refused) => Eff.fail(refused)
+      case Right(text) =>
+        Eff.attempt(
+          LibUVPollingSystem.currentPoller.flatMap(poller => fsRequest(poller, text)(req => submit(poller, req, text.unsafePtr))(interpret)),
+          EmileError.IO.Unexpected(_)
+        )
+
+  // As pathOp, for an operation that takes two paths; each refusal names its argument.
+  private def pathsOp[A](interpret: Ptr[Byte] => Either[EmileError.IO, A])(first: Path, second: Path)(
+    submit: (LibUVPoller, Ptr[Byte], CString, CString) => Int): Eff[EmileError.IO, A] =
+    CTexts.path("first path", first).flatMap(a => CTexts.path("second path", second).map(b => (a, b))) match
+      case Left(refused) => Eff.fail(refused)
+      case Right((a, b)) =>
+        Eff.attempt(
+          LibUVPollingSystem.currentPoller.flatMap(poller =>
+            fsRequest(poller, (a, b))(req => submit(poller, req, a.unsafePtr, b.unsafePtr))(interpret)
+          ),
+          EmileError.IO.Unexpected(_)
+        )
+
+  // Runs `f` on `text` as C text, or fails with the refusal, naming it `what`.
+  private def withText[A](what: String, text: String)(f: CText => Eff[EmileError.IO, A]): Eff[EmileError.IO, A] =
+    CTexts.of(what, text)(EmileError.IO.InvalidArgument(_)).fold(Eff.fail(_), f)
 
   // Submit a path operation whose only outcome is success or a typed failure - the shape every mode-bits and
   // ownership call takes, which the platform object reaches.
-  private[emile] def pathUnitOp(submit: (LibUVPoller, Ptr[Byte]) => Int): Eff[EmileError.IO, Unit] =
-    pathOp(unitResult)(submit)
+  private[emile] def pathUnitOp(path: Path)(submit: (LibUVPoller, Ptr[Byte], CString) => Int): Eff[EmileError.IO, Unit] =
+    pathOp(unitResult)(path)(submit)
 
   private[emile] def copyWith(from: Path, to: Path, flags: Int): Eff[EmileError.IO, Unit] =
-    pathOp(unitResult)((poller, req) =>
-      Zone(LibUV.uv_fs_copyfile(poller.loop, req, toCString(from.toString), toCString(to.toString), flags, fsDeliveryCb))
-    )
+    pathsOp(unitResult)(from, to)((poller, req, a, b) => LibUV.uv_fs_copyfile(poller.loop, req, a, b, flags, fsDeliveryCb))
 
   // Submit an fs op on `poller`'s loop and deliver its typed result. `submit(req)` issues the uv_fs_*
   // call; `interpret(req)` reads the outcome from the completed request, before the cleanup that frees
-  // it. `keepAlive` is held reachable (via the anchored delivery) until the callback fires.
-  // Cancellation cancels a still-queued op; its callback then delivers UV_ECANCELED and reclaims it.
-  private def fsRequest[A](poller: LibUVPoller, keepAlive: AnyRef)(submit: Ptr[Byte] => Int)(
+  // it. `keepAlive` is held reachable until the callback fires. Cancellation cancels a still-queued op;
+  // its callback then delivers UV_ECANCELED and the request is reclaimed like any other.
+  private def fsRequest[A](poller: LibUVPoller, keepAlive: Any)(submit: Ptr[Byte] => Int)(
     interpret: Ptr[Byte] => Either[EmileError.IO, A]): IO[A] =
     IO.async[A]: cb =>
       Routing.onOwner(poller):
         val req = allocRequest()
+        Poller.storeReq(
+          poller,
+          req,
+          RequestCompletion(r => cb(interpret(r)), t => cb(Left(EmileError.IO.Unexpected(t))), keepAlive),
+          cancellable = true
+        )
         val rc = submit(req)
         if rc < 0 then
-          failRequest(req, cb, rc)
+          failRequest(poller, req, cb, rc)
           None
-        else
-          val run: Ptr[Byte] => Unit = r =>
-            val outcome = interpret(r)
-            CallbackBridge.releaseReq(poller, r)
-            cleanupRequest(r)
-            cb(outcome)
-          CallbackBridge.storeReq(poller, req, new FsDelivery(run, keepAlive))
-          Some(Routing.onOwner(poller)(LibUV.uv_cancel(req): Unit))
+        else Some(Routing.onOwner(poller)(LibUV.uv_cancel(req): Unit))
 
-  // The anchored completion for an fsRequest: its delivery closure and any borrowed buffer, kept
-  // reachable while the request is outstanding.
-  final private class FsDelivery(val run: Ptr[Byte] => Unit, @scala.annotation.unused val keepAlive: AnyRef)
-
-  private[emile] val fsDeliveryCb: LibUV.FSCB = (req: Ptr[Byte]) => CallbackBridge.loadReq[FsDelivery](req).run(req)
+  // Every filesystem request's callback: its completion reads the result, and the request is then
+  // cleaned up and freed exactly once.
+  private[emile] val fsDeliveryCb: LibUV.FSCB = (req: Ptr[Byte]) =>
+    Poller.enterFinalReq(req)(cleanupRequest(req)) {
+      case completion: RequestCompletion => completion.complete(req)
+      case _ => ()
+    }
 
   private def unitResult(req: Ptr[Byte]): Either[EmileError.IO, Unit] =
     val result = LibUV.uv_fs_get_result(req).toInt
@@ -339,11 +362,6 @@ object FS:
   private def statusResult(req: Ptr[Byte]): Either[EmileError.IO, FileStatus] =
     val result = LibUV.uv_fs_get_result(req).toInt
     if result < 0 then Left(IOMapping.fromCode(ErrorCode(result))) else Right(FileStatus.fromStat(LibUV.uv_fs_get_statbuf(req)))
-
-  private def statfsResult(req: Ptr[Byte]): Either[EmileError.IO, FileSystemInfo] =
-    val result = LibUV.uv_fs_get_result(req).toInt
-    if result < 0 then Left(IOMapping.fromCode(ErrorCode(result)))
-    else Right(FileSystemInfo.fromStatfs(LibUV.uv_fs_get_ptr(req).asInstanceOf[Ptr[LibUV.Statfs]]))
 
   // realpath / readlink deliver a malloc'd string at req->ptr, freed by the cleanup that follows this
   // read; copy it into an owned Path first.
@@ -366,14 +384,15 @@ object FS:
     if result < 0 then Left(IOMapping.fromCode(ErrorCode(result))) else Right(Path.of(fromCString(LibUV.uv_fs_get_path(req))))
 
   private def acquireTempFile(template: String): Eff[EmileError.IO, TempFile] =
-    Eff.attempt(
-      LibUVPollingSystem.currentPoller.flatMap(poller =>
-        fsRequest(poller, noBuffer)(req => Zone(LibUV.uv_fs_mkstemp(poller.loop, req, toCString(template), fsDeliveryCb)))(req =>
-          mkstempResult(poller, req)
-        )
-      ),
-      EmileError.IO.Unexpected(_)
-    )
+    withText("template", template): text =>
+      Eff.attempt(
+        LibUVPollingSystem.currentPoller.flatMap(poller =>
+          fsRequest(poller, text)(req => LibUV.uv_fs_mkstemp(poller.loop, req, text.unsafePtr, fsDeliveryCb))(req =>
+            mkstempResult(poller, req)
+          )
+        ),
+        EmileError.IO.Unexpected(_)
+      )
 
   // mkstemp: fd at req->result, path at req->path - both read before the cleanup that frees the path.
   private def mkstempResult(poller: LibUVPoller, req: Ptr[Byte]): Either[EmileError.IO, TempFile] =
@@ -389,18 +408,20 @@ object FS:
     EffResource.make[EmileError.IO, DirState](openDir(path))(closeDir)
 
   private def openDir(path: Path): Eff[EmileError.IO, DirState] =
-    Eff.attempt(
-      LibUVPollingSystem.currentPoller.flatMap { poller =>
-        IO(allocDirents()).flatMap { dirents =>
-          fsRequest(poller, noBuffer)(req => Zone(LibUV.uv_fs_opendir(poller.loop, req, toCString(path.toString), fsDeliveryCb)))(
-            openDirResult
-          ).map(dir => new DirState(poller, dir, dirents))
-            // opendir failed: free the dirents block, then re-raise (no dir to close).
-            .onError(_ => IO(stdlib.free(dirents)))
-        }
-      },
-      EmileError.IO.Unexpected(_)
-    )
+    CTexts.path(path) match
+      case Left(refused) => Eff.fail(refused)
+      case Right(text) =>
+        Eff.attempt(
+          LibUVPollingSystem.currentPoller.flatMap { poller =>
+            IO(allocDirents()).flatMap { dirents =>
+              fsRequest(poller, text)(req => LibUV.uv_fs_opendir(poller.loop, req, text.unsafePtr, fsDeliveryCb))(openDirResult)
+                .map(dir => new DirState(poller, dir, dirents))
+                // opendir failed: free the dirents block, then re-raise (no dir to close).
+                .onError(_ => IO(stdlib.free(dirents)))
+            }
+          },
+          EmileError.IO.Unexpected(_)
+        )
 
   // opendir delivers the uv_dir_t at req->ptr, which the cleanup deliberately does NOT free (closedir
   // does), so it survives past the request.
@@ -442,16 +463,17 @@ object FS:
     IO.async[Unit]: cb =>
       Routing.onOwner(state.poller):
         val req = allocRequest()
+        Poller.storeReq(
+          state.poller,
+          req,
+          RequestCompletion(_ => cb(Right(())), t => cb(Left(EmileError.IO.Unexpected(t)))),
+          cancellable = true
+        )
         val rc = LibUV.uv_fs_closedir(state.poller.loop, req, state.dir, fsDeliveryCb)
         if rc < 0 then
+          Poller.unstoreReq(state.poller, req)
           cleanupRequest(req)
           cb(Right(()))
-        else
-          val run: Ptr[Byte] => Unit = r =>
-            CallbackBridge.releaseReq(state.poller, r)
-            cleanupRequest(r)
-            cb(Right(()))
-          CallbackBridge.storeReq(state.poller, req, new FsDelivery(run, noBuffer))
         None
 
   private def allocDirents(): Ptr[LibUV.Dirent] =
@@ -464,8 +486,9 @@ object FS:
     if req == null then throw new OutOfMemoryError("emile: uv_fs_t allocation failed")
     else req
 
-  // Synchronous uv_fs_* failure, before storeReq, so there is no anchor to release - just clean up.
-  private def failRequest[A](req: Ptr[Byte], cb: Either[Throwable, A] => Unit, rc: Int): Unit =
+  // Synchronous uv_fs_* failure: libuv will not call back, so the holder is released here.
+  private def failRequest[A](poller: LibUVPoller, req: Ptr[Byte], cb: Either[Throwable, A] => Unit, rc: Int): Unit =
+    Poller.unstoreReq(poller, req)
     cleanupRequest(req)
     cb(Left(IOMapping.fromCode(ErrorCode(rc))))
 
@@ -483,22 +506,28 @@ object FS:
     case InitFailed(error: EmileError.IO)
     case StartFailed(error: EmileError.IO)
 
-  // The init-then-start sequence shared by watch and poll; only the libuv backend differs.
-  private def acquire(ordinal: Int)(init: (LibUVPoller, Ptr[Byte]) => Int)(start: (LibUVPoller, Ptr[Byte]) => Int)(
+  // The init-then-start sequence shared by watch and poll; only the libuv backend differs. The path
+  // crosses into C through CTexts, refused before anything is allocated.
+  private def acquire(path: Path)(ordinal: Int)(init: (LibUVPoller, Ptr[Byte]) => Int)(start: (Ptr[Byte], CString) => Int)(
     capsOf: Ptr[Byte] => WatchCaps
   ): Eff[EmileError.IO, FS] =
-    Eff.lift:
-      for
-        poller <- LibUVPollingSystem.currentPoller
-        eventsQueue <- UnboundedQueue[IO, Either[EmileError.IO, FSEvent]]
-        changesQueue <- UnboundedQueue[IO, Either[EmileError.IO, Unit]]
-        handle <- IO(allocHandle(ordinal))
-        installed <- Routing.onOwner(poller)(install(poller, handle, eventsQueue, changesQueue, init, start, capsOf))
-        result <- installed match
-                    case Installed.Ready(fs) => IO.pure(Right(fs))
-                    case Installed.InitFailed(error) => IO.pure(Left(error)) // install already freed the un-init'd handle
-                    case Installed.StartFailed(error) => Routing.closeHandle(poller, handle).as(Left(error))
-      yield result
+    CTexts.path(path) match
+      case Left(refused) => Eff.fail(refused)
+      case Right(text) =>
+        Eff.lift:
+          for
+            poller <- LibUVPollingSystem.currentPoller
+            eventsQueue <- UnboundedQueue[IO, Either[EmileError.IO, FSEvent]]
+            changesQueue <- UnboundedQueue[IO, Either[EmileError.IO, Unit]]
+            handle <- IO(allocHandle(ordinal))
+            installed <- Routing.onOwner(poller)(
+                           install(poller, handle, eventsQueue, changesQueue, init, h => start(h, text.unsafePtr), capsOf)
+                         )
+            result <- installed match
+                        case Installed.Ready(fs) => IO.pure(Right(fs))
+                        case Installed.InitFailed(error) => IO.pure(Left(error)) // install already freed the un-init'd handle
+                        case Installed.StartFailed(error) => Routing.closeHandle(poller, handle).as(Left(error))
+          yield result
 
   private def install(
     poller: LibUVPoller,
@@ -506,7 +535,7 @@ object FS:
     eventsQueue: UnboundedQueue[IO, Either[EmileError.IO, FSEvent]],
     changesQueue: UnboundedQueue[IO, Either[EmileError.IO, Unit]],
     init: (LibUVPoller, Ptr[Byte]) => Int,
-    start: (LibUVPoller, Ptr[Byte]) => Int,
+    start: Ptr[Byte] => Int,
     capsOf: Ptr[Byte] => WatchCaps
   ): Installed =
     val initRc = init(poller, handle)
@@ -514,14 +543,14 @@ object FS:
       stdlib.free(handle)
       Installed.InitFailed(IOMapping.fromCode(ErrorCode(initRc)))
     else
-      val startRc = start(poller, handle)
+      val startRc = start(handle)
       if startRc != 0 then Installed.StartFailed(IOMapping.fromCode(ErrorCode(startRc)))
       else
         // The state is built after the start because the caps belong to the STARTED watcher - where
         // the backend is chosen per path, only the start settles it. Nothing can observe the handle
         // in between: this whole step runs on the loop thread, where no callback interleaves.
         val state = new FSState(handle, poller, eventsQueue, changesQueue, capsOf(handle))
-        CallbackBridge.store(poller, handle, state)
+        Poller.store(poller, handle, state)
         Installed.Ready(state)
   end install
 
@@ -570,13 +599,6 @@ object FS:
     else handle
   // scalafix:on DisableSyntax
 
-  private def changeBit(change: FSChange): Int = change match
-    case FSChange.Renamed => LibUV.UV_RENAME
-    case FSChange.Changed => LibUV.UV_CHANGE
-
-  private def decodeChanges(events: Int): Set[FSChange] =
-    FSChange.values.iterator.filter(change => (events & changeBit(change)) != 0).toSet
-
   // libuv passes a NULL filename when the backend supplies no entry name (e.g. a watched file itself).
   // scalafix:off DisableSyntax
   private def decodeFilename(filename: CString): Option[String] =
@@ -598,15 +620,21 @@ object FS:
 
   // uv_fs_event_cb: build the change event and offer it; a negative status is a typed watch error.
   private val fsEventCb: LibUV.FSEventCB = (handle: Ptr[Byte], filename: CString, events: CInt, status: CInt) =>
-    val state = CallbackBridge.load[FSState](handle)
-    if status < 0 then offer(state, Left(IOMapping.fromCode(ErrorCode(status))))
-    else offer(state, Right(FSEvent(decodeChanges(events), decodeFilename(filename))))
+    Poller.enter(handle)(()) {
+      case state: FSState =>
+        if status < 0 then offer(state, Left(IOMapping.fromCode(ErrorCode(status))))
+        else offer(state, Right(FSEvent(EnumSet[FSChange](events.toLong), decodeFilename(filename))))
+      case _ => ()
+    }
 
   // uv_fs_poll_cb: fires only on a stat transition - status < 0 means the path became inaccessible
   // (Renamed), status == 0 means it appeared or its stat changed (Changed). No entry name is available.
   private val fsPollCb: LibUV.FSPollCB = (handle: Ptr[Byte], status: CInt, _: Ptr[Byte], _: Ptr[Byte]) =>
-    val state = CallbackBridge.load[FSState](handle)
-    val change = if status < 0 then FSChange.Renamed else FSChange.Changed
-    offer(state, Right(FSEvent(Set(change), None)))
+    Poller.enter(handle)(()) {
+      case state: FSState =>
+        val change = if status < 0 then FSChange.Renamed else FSChange.Changed
+        offer(state, Right(FSEvent(EnumSet(change), None)))
+      case _ => ()
+    }
 
 end FS

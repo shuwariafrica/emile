@@ -40,7 +40,7 @@ object InboxTest:
   def emile_inbox_test_reset(): Unit = extern
   def emile_inbox_test_post(q: Ptr[Byte], len: CSize): CInt = extern
 
-final class InboxSpec extends EmileSuite:
+final class CInboxSpec extends EmileSuite:
 
   private val Capacity = 4096
   private val MaxMessage = 512
@@ -53,7 +53,7 @@ final class InboxSpec extends EmileSuite:
 
   test("every message two foreign posters send is delivered exactly once, in each poster's order") {
     val perPoster = 2000
-    Inbox
+    CInbox
       .resource(Capacity, MaxMessage)
       .use { inbox =>
         for
@@ -98,7 +98,7 @@ final class InboxSpec extends EmileSuite:
   }
 
   test("a message longer than maxMessage is refused as oversize, and a message within it is accepted") {
-    Inbox
+    CInbox
       .resource(Capacity, MaxMessage)
       .use(inbox =>
         IO:
@@ -110,7 +110,7 @@ final class InboxSpec extends EmileSuite:
   }
 
   test("posts are refused as full once the ring is full, with nothing draining") {
-    Inbox
+    CInbox
       .resource(256, 64)
       .use(inbox =>
         IO:
@@ -124,7 +124,7 @@ final class InboxSpec extends EmileSuite:
   }
 
   test("a post after the inbox is closed is refused as closed") {
-    Inbox
+    CInbox
       .resource(Capacity, MaxMessage)
       .use(inbox =>
         IO:
@@ -137,21 +137,21 @@ final class InboxSpec extends EmileSuite:
   }
 
   test("a geometry that could refuse a message on an empty ring is refused at construction") {
-    def refused(resource: EffResource[EmileError.IO, Inbox]): IO[Unit] =
+    def refused(resource: EffResource[EmileError.IO, CInbox]): IO[Unit] =
       resource.use(_ => Eff.unit).either.absolve.map {
         case Left(EmileError.IO.InvalidArgument(_)) => ()
         case other => fail(s"expected InvalidArgument, got: $other")
       }
-    (refused(Inbox.resource(0, 8)) *> refused(Inbox.resource(64, -1)) *> refused(Inbox.resource(64, 36)))
+    (refused(CInbox.resource(0, 8)) *> refused(CInbox.resource(64, -1)) *> refused(CInbox.resource(64, 36)))
       .timeout(10.seconds)
   }
 
   test("a message that fits within half the capacity is admitted, the pad on wrap allowed for") {
-    Inbox.resource(64, 28).use(_ => Eff.unit).absolve.timeout(10.seconds)
+    CInbox.resource(64, 28).use(_ => Eff.unit).absolve.timeout(10.seconds)
   }
 
   test("a zero-length message is delivered as an empty slice, and the message behind it follows") {
-    Inbox
+    CInbox
       .resource(Capacity, MaxMessage)
       .use(inbox =>
         for
@@ -176,7 +176,7 @@ final class InboxSpec extends EmileSuite:
   }
 
   test("a message the consumer refused is still there for the next consume") {
-    Inbox
+    CInbox
       .resource(Capacity, MaxMessage)
       .use(inbox =>
         for
@@ -205,7 +205,7 @@ final class InboxSpec extends EmileSuite:
 
   test("chunks bounds what it buffers, refusing the host rather than losing or repeating a message") {
     val messages = 200
-    Inbox
+    CInbox
       .resource(256, 64)
       .use(inbox =>
         for
@@ -224,7 +224,7 @@ final class InboxSpec extends EmileSuite:
   }
 
   test("a chunks buffer below one message fails the stream rather than holding nothing") {
-    Inbox
+    CInbox
       .resource(Capacity, MaxMessage)
       .use(inbox =>
         inbox.chunks(0).compile.drain.either.map {
@@ -238,7 +238,7 @@ final class InboxSpec extends EmileSuite:
 
   test("a chunks buffer of one message delivers every message in order under a slow consumer") {
     val messages = 100
-    Inbox
+    CInbox
       .resource(256, 64)
       .use(inbox =>
         for
@@ -253,7 +253,7 @@ final class InboxSpec extends EmileSuite:
   }
 
   test("an idle chunks stream is cancelled promptly") {
-    Inbox
+    CInbox
       .resource(Capacity, MaxMessage)
       .use(inbox =>
         for
@@ -269,7 +269,7 @@ final class InboxSpec extends EmileSuite:
   }
 
   test("a consume begun after the inbox released is refused as closed") {
-    Inbox
+    CInbox
       .resource(Capacity, MaxMessage)
       .use(inbox => IO.pure(inbox))
       .absolve
@@ -279,7 +279,7 @@ final class InboxSpec extends EmileSuite:
   }
 
   test("a chunks stream begun after the inbox released fails as closed") {
-    Inbox
+    CInbox
       .resource(Capacity, MaxMessage)
       .use(inbox => IO.pure(inbox))
       .absolve
@@ -289,7 +289,7 @@ final class InboxSpec extends EmileSuite:
   }
 
   test("a consume parked when the inbox releases is completed rather than left waiting") {
-    Inbox
+    CInbox
       .resource(Capacity, MaxMessage)
       .use(inbox => inbox.consume[Nothing](_ => Right(())).either.absolve.start.flatMap(fibre => IO.sleep(200.millis).as(fibre)))
       .absolve
@@ -299,7 +299,7 @@ final class InboxSpec extends EmileSuite:
   }
 
   test("a consumer that cannot refuse takes every message in order") {
-    Inbox
+    CInbox
       .resource(Capacity, MaxMessage)
       .use(inbox =>
         for
@@ -323,7 +323,7 @@ final class InboxSpec extends EmileSuite:
   }
 
   test("a second concurrent consume fails with ConflictingOperation") {
-    Inbox
+    CInbox
       .resource(Capacity, MaxMessage)
       .use(inbox =>
         for
@@ -340,7 +340,7 @@ final class InboxSpec extends EmileSuite:
   }
 
   test("a Left from the drain is terminal and surfaces on the channel") {
-    Inbox
+    CInbox
       .resource(Capacity, MaxMessage)
       .use(inbox =>
         for
@@ -356,7 +356,7 @@ final class InboxSpec extends EmileSuite:
   }
 
   test("a close while a poster is running refuses it and quiesces, leaving release safe") {
-    Inbox
+    CInbox
       .resource(Capacity, MaxMessage)
       .use(inbox =>
         for
@@ -379,4 +379,4 @@ final class InboxSpec extends EmileSuite:
     val bytes = chunk.toArray
     (0 until 4).foldLeft(0)((acc, i) => acc | ((bytes(1 + i) & 0xff) << (8 * i)))
 
-end InboxSpec
+end CInboxSpec

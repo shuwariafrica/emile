@@ -32,7 +32,7 @@ final private class AsyncSignalState(val wakeups: Queue[IO, Unit], val consuming
   * coalesces like an edge-triggered signal: a capacity-one circular buffer keeps only the latest
   * pending wake-up, so N rapid fires surface as M (`<=` N) elements. The stream is drained by a
   * single subscriber. A thread the Scala Native runtime did not create must not run this, or any
-  * other Scala: that crossing is [[Inbox]].
+  * other Scala: that crossing is [[CInbox]].
   */
 opaque type AsyncSignal = AsyncSignalState
 

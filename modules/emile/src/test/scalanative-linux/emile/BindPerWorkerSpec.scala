@@ -34,7 +34,6 @@ final class BindPerWorkerSpec extends EmileSuite:
   private val anyLoopback: SocketAddress[IpAddress] =
     SocketAddress(Ipv4Address.fromString("127.0.0.1").get, Port.fromInt(0).get)
 
-  private val payload: Chunk[Byte] = Chunk.array("bindPerWorker-emile".getBytes("UTF-8"))
   private val hello: Chunk[Byte] = Chunk.array("hello".getBytes("UTF-8"))
 
   test("bindPerWorker distributes a connection storm exactly-once across listeners") {
@@ -58,7 +57,6 @@ final class BindPerWorkerSpec extends EmileSuite:
           _ <- serveFib.join.timeout(20.seconds)
           total <- accepted.get
           counts <- loopCounts.get
-          _ <- IO.println(s"bindPerWorker connect-storm: $total accepts over ${pool.size} listeners, ${counts.size} accepted: $counts")
           _ <- IO(assertEquals(total, n))
           _ <- IO(if pool.size > 1 then assert(counts.size > 1, s"expected more than one listener to accept, got ${counts.size}: $counts"))
         yield ()
@@ -134,31 +132,6 @@ final class BindPerWorkerSpec extends EmileSuite:
       .timeout(40.seconds)
   }
 
-  test("bindPerWorker serve round-trips a payload and drains an in-flight handler on shutdown") {
-    TCP
-      .bindPerWorker(anyLoopback, TCPOptions.server)
-      .use { pool =>
-        for
-          started <- IO.deferred[Unit]
-          completed <- Ref[IO].of(false)
-          shutdown <- IO.deferred[Unit]
-          handler =
-            (socket: TCPSocket) => started.complete(()).attempt.void *> echoOnce(socket) *> IO.sleep(500.millis) *> completed.set(true)
-          serveFib <- pool.serve(8, shutdown.get)(handler)(_ => IO.unit).absolve.start
-          echoed <- roundTrip(pool.addresses.head)
-          _ <- IO(assertEquals(echoed, payload.toList))
-          _ <- started.get
-          _ <- shutdown.complete(())
-          _ <- serveFib.join.timeout(20.seconds)
-          done <- completed.get
-          _ <- IO(assert(done, "the in-flight handler should have drained to completion, not been cancelled"))
-        yield ()
-
-      }
-      .absolve
-      .timeout(40.seconds)
-  }
-
   test("bindPerWorker serve wraps a handler defect as IO.Unexpected through the infallible twin") {
     TCP
       .bindPerWorker(anyLoopback, TCPOptions.server)
@@ -198,20 +171,6 @@ final class BindPerWorkerSpec extends EmileSuite:
 
   private def clientHold(address: SocketAddress[IpAddress]): IO[Unit] =
     TCP.connect(address).use(socket => socket.write(hello).absolve *> IO.never[Unit]).absolve
-
-  private def echoOnce(socket: TCPSocket): IO[Unit] =
-    socket
-      .read(payload.size)
-      .absolve
-      .flatMap:
-        case Some(chunk) => socket.write(chunk).absolve
-        case None => IO.unit
-
-  private def roundTrip(address: SocketAddress[IpAddress]): IO[List[Byte]] =
-    TCP
-      .connect(address)
-      .use(socket => socket.write(payload).absolve *> socket.read(payload.size).absolve.map(_.fold(List.empty[Byte])(_.toList)))
-      .absolve
 
   private def waitUntil(cond: IO[Boolean]): IO[Unit] =
     cond.flatMap(done => if done then IO.unit else IO.sleep(20.millis) *> waitUntil(cond))

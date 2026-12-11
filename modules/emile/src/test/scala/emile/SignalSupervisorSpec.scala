@@ -17,7 +17,6 @@ package emile
 
 import scala.concurrent.duration.*
 import scala.scalanative.libc.signal as clib
-import scala.scalanative.posix.signal as posix
 import scala.scalanative.runtime.Intrinsics
 import scala.scalanative.runtime.toRawPtr
 import scala.scalanative.unsafe.CFuncPtr
@@ -26,14 +25,16 @@ import scala.scalanative.unsafe.CInt
 
 import cats.effect.IO
 
-// Covers the signal supervisor: a single delivery reaches every concurrent watcher (`SIGURG`,
-// whose default disposition is to be ignored), and the prior disposition is restored when the last
-// subscriber for a signal unsubscribes.
+// Covers the signal supervisor: a single delivery reaches every concurrent watcher, and the prior
+// disposition is restored when the last subscriber for a signal unsubscribes.
 final class SignalSupervisorSpec extends EmileSuite:
 
+  // The platform's raisable signal is ignored by default, so a raise that lands before a watch is
+  // installed does not end the test process.
   test("a raised signal reaches every concurrent watcher") {
-    val watch = Signal.watch(CatchableSignal.of(posix.SIGURG).getOrElse(fail("SIGURG is catchable"))).head.compile.drain.absolve
-    val raise = IO.sleep(250.millis) *> IO(clib.raise(posix.SIGURG): Unit)
+    val signum = PlatformFixtures.raisable
+    val watch = Signal.watch(signum).head.compile.drain.absolve
+    val raise = IO.sleep(250.millis) *> IO(clib.raise(SignalNumber.unwrap(signum)): Unit)
     watch.both(watch).both(raise).timeout(5.seconds).void
   }
 

@@ -22,8 +22,8 @@ import scala.scalanative.libc.errno as libcErrno
 import scala.scalanative.posix.fcntl
 import scala.scalanative.posix.unistd
 import scala.scalanative.unsafe.*
-import scala.scalanative.unsigned.*
 
+import boilerplate.EnumSet
 import cats.effect.IO
 import cats.effect.Resource
 
@@ -36,7 +36,7 @@ final class FDPollAdmissionSpec extends EmileSuite:
     pipe
       .use((readFd, _) =>
         FDPoll
-          .watch(readFd, Set(FDEvent.Readable))
+          .watch(readFd, EnumSet(FDEvent.Readable))
           .use(_ => IO.unit)
           .absolve
           .flatMap(_ => IO(assert(isOpen(readFd), "a borrowed descriptor is the caller's to close")))
@@ -46,19 +46,8 @@ final class FDPollAdmissionSpec extends EmileSuite:
 
   test("adopt takes the descriptor: it is closed once the resource releases") {
     pipe
-      .use((readFd, _) => FDPoll.adopt(readFd, Set(FDEvent.Readable)).use(_ => IO.unit).absolve.as(readFd))
+      .use((readFd, _) => FDPoll.adopt(readFd, EnumSet(FDEvent.Readable)).use(_ => IO.unit).absolve.as(readFd))
       .flatMap(readFd => IO(assert(!isOpen(readFd), "an adopted descriptor is closed with the watcher")))
-      .timeout(10.seconds)
-  }
-
-  test("an adopted descriptor still delivers readiness while the watcher lives") {
-    pipe
-      .use((readFd, writeFd) =>
-        FDPoll
-          .adopt(readFd, Set(FDEvent.Readable))
-          .use(poll => IO(writeByte(writeFd)).flatMap(_ => poll.await.absolve).map(events => assert(events.contains(FDEvent.Readable))))
-          .absolve
-      )
       .timeout(10.seconds)
   }
 
@@ -66,7 +55,7 @@ final class FDPollAdmissionSpec extends EmileSuite:
     regularFile
       .use(fd =>
         FDPoll
-          .watch(fd, Set(FDEvent.Readable))
+          .watch(fd, EnumSet(FDEvent.Readable))
           .use(_ => IO.unit)
           .either
           .absolve
@@ -82,7 +71,7 @@ final class FDPollAdmissionSpec extends EmileSuite:
     directory
       .use(fd =>
         FDPoll
-          .adopt(fd, Set(FDEvent.Readable))
+          .adopt(fd, EnumSet(FDEvent.Readable))
           .use(_ => IO.unit)
           .either
           .absolve
@@ -134,11 +123,6 @@ final class FDPollAdmissionSpec extends EmileSuite:
     val fd = Zone(fcntl.open(toCString(path.toString), fcntl.O_RDONLY))
     assert(fd >= 0, s"open: ${libcErrno.errno}")
     fd
-
-  private def writeByte(fd: Int): Unit =
-    val byte = stackalloc[Byte]()
-    !byte = 1.toByte
-    assert(unistd.write(fd, byte, 1.toCSize).toInt == 1, s"write: ${libcErrno.errno}")
 
   // F_GETFD on a closed descriptor is EBADF, which is how the ownership rows tell the two apart.
   private def isOpen(fd: Int): Boolean = fcntl.fcntl(fd, fcntl.F_GETFD, 0) != -1

@@ -16,9 +16,6 @@
 package emile.unsafe
 
 import scala.scalanative.libc.stdlib
-import scala.scalanative.runtime.Intrinsics
-import scala.scalanative.runtime.fromRawPtr
-import scala.scalanative.runtime.toRawPtr
 import scala.scalanative.unsafe.Ptr
 import scala.util.control.NonFatal
 
@@ -73,69 +70,31 @@ private[emile] object Routing:
     catch case t: Throwable => Left(t)
 
   // Close `handle` on `poller`'s loop thread, completing once libuv's close callback has fired and freed the
-  // handle's C memory - the canonical release step for a libuv handle. The completion callback rides through
-  // a `(LibUVPoller, cb)` closure in the handle's `data` slot so the close callback can release the anchor
-  // entry before freeing the C memory.
+  // handle's C memory - the canonical release step for a libuv handle. Any holder still in the handle's data
+  // slot is released first, so a callback libuv runs before the close finds nothing.
   def closeHandle(poller: LibUVPoller, handle: Ptr[Byte]): IO[Unit] =
     IO.async[Unit]: cb =>
       onOwner(poller):
-        CallbackBridge.store(poller, handle, new CloseCompletion(poller, cb))
+        Poller.clear(poller, handle)
+        Poller.store(poller, handle, new CloseCompletion(cb))
         LibUV.uv_close(handle, closeHandleCb)
         None
 
-  // Completion holder stored in a handle's `data` slot before it is closed - carries the poller (to release
-  // the anchor) and the continuation to fire once the handle is freed. Shared with an abortive
+  // The continuation a handle's close completes once the handle is freed. Shared with an abortive
   // `uv_tcp_close_reset`, which frees through the same `closeHandleCb`.
-  final private[emile] class CloseCompletion(val poller: LibUVPoller, val cb: Either[Throwable, Unit] => Unit)
+  final private[emile] class CloseCompletion(val cb: Either[Throwable, Unit] => Unit) extends Callback:
+    def fault(t: Throwable): Unit = cb(Left(EmileError.IO.Unexpected(t)))
 
-  // The `uv_close` callback that releases the anchor, frees the handle, and completes the stored
-  // `CloseCompletion` - shared by `closeHandle` and by an abortive `uv_tcp_close_reset`.
+  // The `uv_close` callback shared by `closeHandle` and an abortive `uv_tcp_close_reset`: it frees the
+  // handle exactly once, then completes the stored `CloseCompletion`.
   private[emile] val closeHandleCb: LibUV.CloseCB = (handle: Ptr[Byte]) =>
-    val completion = CallbackBridge.load[CloseCompletion](handle)
-    CallbackBridge.clear(completion.poller, handle)
-    stdlib.free(handle)
-    completion.cb(Right(()))
+    Poller.enterFinal(handle)(stdlib.free(handle)) {
+      case completion: CloseCompletion => completion.cb(Right(()))
+      case _ => ()
+    }
+
+  // The close callback of a handle with no completion to run: frees it exactly once, releasing any
+  // holder still in its data slot.
+  private[emile] val freeHandleCb: LibUV.CloseCB = (handle: Ptr[Byte]) => Poller.enterFinal(handle)(stdlib.free(handle))(_ => ())
 
 end Routing
-
-// Storage of a callback holder in a libuv handle's or request's `data` slot, paired with a GC-reachability
-// anchor in the owning `LibUVPoller.anchors` map. `Intrinsics.castObjectToRawPtr` is a pure
-// reinterpretation, so without the anchor a stored holder is collectible the moment its last Scala-side
-// reference goes out of scope - cf. cats-effect `EpollSystem`'s `handles` map. `clear` / `releaseReq`
-// remove the anchor when the slot is released; the trampoline-side `load` / `loadReq` recover the holder
-// via the raw pointer.
-private[emile] object CallbackBridge:
-
-  inline def store(poller: LibUVPoller, handle: Ptr[Byte], holder: AnyRef): Unit =
-    poller.anchors.put(addrOf(handle), holder): Unit
-    LibUV.uv_handle_set_data(handle, fromRawPtr[Byte](Intrinsics.castObjectToRawPtr(holder)))
-
-  inline def load[H <: AnyRef](handle: Ptr[Byte]): H =
-    // FFI recovery: the slot holds exactly the H that `store` placed there.
-    Intrinsics.castRawPtrToObject(toRawPtr(LibUV.uv_handle_get_data(handle))).asInstanceOf[H] // scalafix:ok
-
-  inline def clear(poller: LibUVPoller, handle: Ptr[Byte]): Unit =
-    poller.anchors.remove(addrOf(handle)): Unit
-    LibUV.uv_handle_set_data(handle, fromRawPtr[Byte](Intrinsics.castLongToRawPtr(0L)))
-
-  // A request is recorded in `poller.outstandingReqs` as well as anchored, so `close()` can cancel one still
-  // in flight at shutdown.
-  inline def storeReq(poller: LibUVPoller, req: Ptr[Byte], holder: AnyRef): Unit =
-    poller.anchors.put(addrOf(req), holder): Unit
-    poller.outstandingReqs.put(addrOf(req), req): Unit
-    LibUV.uv_req_set_data(req, fromRawPtr[Byte](Intrinsics.castObjectToRawPtr(holder)))
-
-  // Release a request's anchor and outstanding-request record - paired one-to-one with `storeReq`; the
-  // request's `data` slot is freed alongside the request itself, so no slot null-out is needed.
-  inline def releaseReq(poller: LibUVPoller, req: Ptr[Byte]): Unit =
-    poller.anchors.remove(addrOf(req)): Unit
-    poller.outstandingReqs.remove(addrOf(req)): Unit
-
-  inline def loadReq[H <: AnyRef](req: Ptr[Byte]): H =
-    // FFI recovery: the slot holds exactly the H that `storeReq` placed there.
-    Intrinsics.castRawPtrToObject(toRawPtr(LibUV.uv_req_get_data(req))).asInstanceOf[H] // scalafix:ok
-
-  private inline def addrOf(ptr: Ptr[Byte]): Long =
-    Intrinsics.castRawPtrToLong(toRawPtr(ptr))
-
-end CallbackBridge

@@ -15,18 +15,21 @@
  */
 package emile
 
+import scala.language.experimental.captureChecking
 import scala.scalanative.libc.stdlib
 import scala.scalanative.unsafe.*
 import scala.scalanative.unsigned.*
 
 import boilerplate.Slice
+import boilerplate.Write
 import boilerplate.effect.Eff
 import cats.effect.IO
 
-import emile.unsafe.CallbackBridge
 import emile.unsafe.LibUV
 import emile.unsafe.LibUVPoller
+import emile.unsafe.Poller
 import emile.unsafe.Routing
+import emile.unsafe.StatusCompletion
 
 /** System-CSPRNG random bytes (`uv_random`), filled on libuv's worker threadpool.
   *
@@ -41,10 +44,10 @@ import emile.unsafe.Routing
   */
 object Random:
 
-  /** Fills `slice` with random bytes; an empty slice is a no-op. The region is borrowed until the
-    * effect completes.
-    */
-  def fill(slice: Slice): Eff[EmileError.IO, Unit] =
+  export RandomSeams.fill
+
+  // Fills the bytes `slice` views, for the seam.
+  private[emile] def fillView(slice: Slice[Write]): Eff[EmileError.IO, Unit] =
     if slice.isEmpty then Eff.succeed(())
     else
       Eff.attempt(
@@ -65,7 +68,7 @@ object Random:
         EmileError.IO.Unexpected(_)
       )
 
-  // FFI: request alloc null-check and free, buffer keep-alive holder, callback recovery.
+  // FFI: request alloc null-check and free.
   // scalafix:off DisableSyntax
 
   // uv_random with flags 0; async, so it runs on the threadpool. `keepAlive` holds the fill buffer
@@ -74,29 +77,26 @@ object Random:
     IO.async[Unit]: cb =>
       Routing.onOwner(poller):
         val req = allocRandomRequest()
+        val completion = StatusCompletion(
+          status => if status < 0 then cb(Left(IOMapping.fromCode(ErrorCode(status)))) else cb(Right(())),
+          t => cb(Left(EmileError.IO.Unexpected(t))),
+          keepAlive
+        )
+        Poller.storeReq(poller, req, completion, cancellable = true)
         val rc = LibUV.uv_random(poller.loop, req, buf, len.toCSize, 0.toUInt, randomCb)
         if rc < 0 then
+          Poller.unstoreReq(poller, req)
           stdlib.free(req)
           cb(Left(IOMapping.fromCode(ErrorCode(rc))))
           None
-        else
-          CallbackBridge.storeReq(poller, req, new RandomState(poller, cb, keepAlive))
-          Some(Routing.onOwner(poller)(LibUV.uv_cancel(req): Unit))
-
-  // The anchored completion for a uv_random request: the callback and the fill buffer, held reachable
-  // while the request is outstanding.
-  final private class RandomState(
-    val poller: LibUVPoller,
-    val cb: Either[Throwable, Unit] => Unit,
-    @scala.annotation.unused val keepAlive: AnyRef
-  )
+        else Some(Routing.onOwner(poller)(LibUV.uv_cancel(req): Unit))
 
   // uv_random is not an fs request, so the uv_random_t is freed directly (no uv_fs_req_cleanup).
   private val randomCb: LibUV.RandomCB = (req: Ptr[Byte], status: CInt, _: Ptr[Byte], _: CSize) =>
-    val state = CallbackBridge.loadReq[RandomState](req)
-    CallbackBridge.releaseReq(state.poller, req)
-    stdlib.free(req)
-    if status < 0 then state.cb(Left(IOMapping.fromCode(ErrorCode(status)))) else state.cb(Right(()))
+    Poller.enterFinalReq(req)(stdlib.free(req)) {
+      case completion: StatusCompletion => completion.complete(status)
+      case _ => ()
+    }
 
   private def allocRandomRequest(): Ptr[Byte] =
     val req = stdlib.calloc(1.toCSize, LibUV.uv_req_size(LibUV.UV_RANDOM))

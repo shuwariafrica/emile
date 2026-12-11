@@ -16,23 +16,28 @@
 package emile
 
 import java.nio.file.Path
+import scala.language.experimental.captureChecking
 import scala.scalanative.libc.stdlib
 import scala.scalanative.unsafe.*
 import scala.scalanative.unsigned.*
 
+import boilerplate.NativeBuffer
+import boilerplate.Read
 import boilerplate.Slice
 import boilerplate.effect.Eff
 import boilerplate.effect.EffResource
 import boilerplate.stream.EffPipe
 import boilerplate.stream.EffStream
+import boilerplate.stream.toSlice
 import cats.effect.IO
 import fs2.Chunk
 import fs2.Stream
 
-import emile.unsafe.CallbackBridge
+import emile.unsafe.Buffers
 import emile.unsafe.LibUV
 import emile.unsafe.LibUVPoller
-import emile.unsafe.ResizableBuffer
+import emile.unsafe.Poller
+import emile.unsafe.RequestCompletion
 import emile.unsafe.Routing
 
 final private class OpenFileState(val file: Int, val poller: LibUVPoller)
@@ -51,6 +56,7 @@ opaque type OpenFile = OpenFileState
 object OpenFile:
 
   export OpenFilePlatform.*
+  export OpenFileSeams.*
 
   /** Opens `path` read-only; the file must already exist. The descriptor is closed when the
     * resource releases, and while open the same file may serve repeated reads.
@@ -98,22 +104,6 @@ object OpenFile:
     def reads: EffStream[EmileError.IO, Byte] =
       Stream.resource(readsResource(file).absolve).flatMap(state => Stream.repeatEval(readsRead(state))).unNoneTerminate.unchunks
 
-    /** Writes every byte of `slice` at the current position, advancing it. The region is borrowed
-      * until the effect completes, so do not mutate it while the write is in flight; a reusable
-      * write scratch is an owned array framed as a [[boilerplate.Slice Slice]] per fill, its
-      * completion sequenced before the next fill. A short native write is completed by resubmitting
-      * the remainder, so a genuine error - never a partial write - surfaces.
-      */
-    def write(slice: Slice): Eff[EmileError.IO, Unit] =
-      Eff.attempt(writeAll(file, slice, -1L), EmileError.IO.Unexpected(_))
-
-    /** Writes every byte of `slice` at `offset` without moving the current position. Under an
-      * append mode the kernel ignores `offset` and the bytes still land at end of file. Borrowing
-      * and short-write handling are as for the current-position [[write]].
-      */
-    def write(slice: Slice, offset: Long): Eff[EmileError.IO, Unit] =
-      Eff.attempt(writeAll(file, slice, offset), EmileError.IO.Unexpected(_))
-
     /** A sink writing every byte the source emits at the current position, chunk by chunk - the
       * append-a-record shape for a file logger over `stream.through(file.writes)`.
       */
@@ -158,6 +148,10 @@ object OpenFile:
 
   private[emile] def close(file: OpenFile): IO[Unit] = closeFile(file)
 
+  // Writes every byte `slice` views, at `offset` (-1: the current position), for the seams.
+  private[emile] def writeView(file: OpenFile, slice: Slice[Read], offset: Long): Eff[EmileError.IO, Unit] =
+    Eff.attempt(writeAll(file, slice, offset), EmileError.IO.Unexpected(_))
+
   private def release(file: OpenFile): IO[Unit] =
     closeFile(file)
 
@@ -170,84 +164,96 @@ object OpenFile:
   private def openFile(poller: LibUVPoller, path: Path, flags: Int, permissions: Int): IO[Int] =
     IO.async[Int]: cb =>
       Routing.onOwner(poller):
-        val request = new OpenRequest(cb)
-        val req = allocRequest()
-        val rc = startOpen(poller, req, path, flags, permissions)
-        if rc < 0 then
-          failRequest(req, cb, rc)
-          None
-        else
-          CallbackBridge.storeReq(poller, req, openDeliver(poller, request))
-          // uv_cancel only stops a still-queued open. If one a worker has begun completes anyway, its
-          // callback fires after this cb is dead, so the flag tells openDeliver to close the delivered
-          // fd rather than orphan it. A queued open cancels to UV_ECANCELED, an error with no fd.
-          Some(Routing.onOwner(poller) { request.cancelled = true; LibUV.uv_cancel(req): Unit })
+        CTexts.path(path) match
+          case Left(refused) =>
+            cb(Left(refused))
+            None
+          case Right(text) =>
+            val request = new OpenRequest(cb)
+            val req = allocRequest()
+            Poller.storeReq(poller, req, openCompletion(poller, request), cancellable = true)
+            val rc = LibUV.uv_fs_open(poller.loop, req, text.unsafePtr, flags, permissions, fsDeliveryCb)
+            if rc < 0 then
+              failRequest(poller, req, cb, rc)
+              None
+            else
+              // uv_cancel only stops a still-queued open. If one a worker has begun completes anyway, its
+              // callback fires after this cb is dead, so the flag tells the completion to close the
+              // delivered fd rather than orphan it. A queued open cancels to UV_ECANCELED, an error with
+              // no fd.
+              Some(Routing.onOwner(poller) { request.cancelled = true; LibUV.uv_cancel(req): Unit })
 
   private def statSize(file: OpenFile): IO[Long] =
     IO.async[Long]: cb =>
       Routing.onOwner(file.poller):
         val req = allocRequest()
-        val rc = LibUV.uv_fs_fstat(file.poller.loop, req, file.file, fsCb)
+        Poller.storeReq(file.poller, req, statCompletion(cb), cancellable = true)
+        val rc = LibUV.uv_fs_fstat(file.poller.loop, req, file.file, fsDeliveryCb)
         if rc < 0 then
-          failRequest(req, cb, rc)
+          failRequest(file.poller, req, cb, rc)
           None
-        else
-          CallbackBridge.storeReq(file.poller, req, statDeliver(file.poller, cb))
-          Some(Routing.onOwner(file.poller)(LibUV.uv_cancel(req): Unit))
+        else Some(Routing.onOwner(file.poller)(LibUV.uv_cancel(req): Unit))
 
   private def readOnce(file: OpenFile, maxBytes: Int): Eff[EmileError.IO, Option[Chunk[Byte]]] =
     Eff.attempt(readFile(file, maxBytes), EmileError.IO.Unexpected(_))
 
-  // The per-read buffer is freed in readDeliver on every path: uv_cancel only stops a still-queued
-  // read, so one a threadpool worker has already begun still runs to completion and must reclaim it.
+  // The per-read buffer is held by the completion until the read's callback has run: uv_cancel only
+  // stops a still-queued read, so one a threadpool worker has already begun still writes into it.
   private def readFile(file: OpenFile, maxBytes: Int): IO[Option[Chunk[Byte]]] =
-    IO.async[Option[Chunk[Byte]]]: cb =>
-      Routing.onOwner(file.poller):
-        val req = allocRequest()
-        val buf = allocReadBuffer(maxBytes)
-        val bufs = stackalloc[LibUV.Buf]()
-        bufs._1 = buf
-        bufs._2 = maxBytes.toCSize
-        val rc = LibUV.uv_fs_read(file.poller.loop, req, file.file, bufs, 1.toUInt, -1L, fsCb)
-        if rc < 0 then
-          stdlib.free(buf)
-          failRequest(req, cb, rc)
-          None
-        else
-          CallbackBridge.storeReq(file.poller, req, readDeliver(file.poller, cb, buf))
-          Some(Routing.onOwner(file.poller)(LibUV.uv_cancel(req): Unit))
+    if maxBytes < 1 then IO.raiseError(EmileError.IO.InvalidArgument(s"read size must be at least 1, was $maxBytes"))
+    else
+      IO.async[Option[Chunk[Byte]]]: cb =>
+        Routing.onOwner(file.poller):
+          val req = allocRequest()
+          val buffer = Buffers.allocate(maxBytes)
+          val bufs = stackalloc[LibUV.Buf]()
+          bufs._1 = Buffers.address(buffer, maxBytes)
+          bufs._2 = maxBytes.toCSize
+          Poller.storeReq(file.poller, req, readCompletion(cb, buffer, freeAfter = true), cancellable = true)
+          val rc = LibUV.uv_fs_read(file.poller.loop, req, file.file, bufs, 1.toUInt, -1L, fsDeliveryCb)
+          if rc < 0 then
+            buffer.free()
+            failRequest(file.poller, req, cb, rc)
+            None
+          else Some(Routing.onOwner(file.poller)(LibUV.uv_cancel(req): Unit))
 
   // uv_fs_close; the descriptor is treated as released whatever the close result.
   private def closeFile(file: OpenFile): IO[Unit] =
     IO.async[Unit]: cb =>
       Routing.onOwner(file.poller):
         val req = allocRequest()
-        val rc = LibUV.uv_fs_close(file.poller.loop, req, file.file, fsCb)
+        Poller.storeReq(
+          file.poller,
+          req,
+          RequestCompletion(_ => cb(Right(())), t => cb(Left(EmileError.IO.Unexpected(t)))),
+          cancellable = true
+        )
+        val rc = LibUV.uv_fs_close(file.poller.loop, req, file.file, fsDeliveryCb)
         if rc < 0 then
+          Poller.unstoreReq(file.poller, req)
           cleanupRequest(req)
           cb(Right(()))
-        else CallbackBridge.storeReq(file.poller, req, closeDeliver(file.poller, cb))
         None
 
-  private def startOpen(poller: LibUVPoller, req: Ptr[Byte], path: Path, flags: Int, permissions: Int): Int =
-    Zone(LibUV.uv_fs_open(poller.loop, req, toCString(path.toString), flags, permissions, fsCb))
-
-  // Synchronous uv_fs_* failure: it occurs before storeReq, so there is no anchor to release - just
-  // clean up the request and fail the callback.
-  private def failRequest[A](req: Ptr[Byte], cb: Either[Throwable, A] => Unit, rc: Int): Unit =
+  // Synchronous uv_fs_* failure: libuv will not call back, so the holder is released here and the
+  // request cleaned up.
+  private def failRequest[A](poller: LibUVPoller, req: Ptr[Byte], cb: Either[Throwable, A] => Unit, rc: Int): Unit =
+    Poller.unstoreReq(poller, req)
     cleanupRequest(req)
     cb(Left(IOMapping.fromCode(ErrorCode(rc))))
 
-  private def openDeliver(poller: LibUVPoller, request: OpenRequest): Ptr[Byte] => Unit =
-    req =>
-      val result = LibUV.uv_fs_get_result(req).toInt
-      CallbackBridge.releaseReq(poller, req)
-      cleanupRequest(req)
-      if result < 0 then request.cb(Left(IOMapping.fromCode(ErrorCode(result))))
-      // The open completed after a cancel (uv_cancel could not stop it); the cb is dead, so close the
-      // delivered fd rather than leak it.
-      else if request.cancelled then closeOrphan(poller, result)
-      else request.cb(Right(result))
+  private def openCompletion(poller: LibUVPoller, request: OpenRequest): RequestCompletion =
+    RequestCompletion(
+      req =>
+        val result = LibUV.uv_fs_get_result(req).toInt
+        if result < 0 then request.cb(Left(IOMapping.fromCode(ErrorCode(result))))
+        // The open completed after a cancel (uv_cancel could not stop it); the cb is dead, so close the
+        // delivered fd rather than leak it.
+        else if request.cancelled then closeOrphan(poller, result)
+        else request.cb(Right(result))
+      ,
+      t => request.cb(Left(EmileError.IO.Unexpected(t)))
+    )
 
   // Fire-and-forget close of an fd delivered after its acquire was cancelled - no fiber awaits it.
   private def closeOrphan(poller: LibUVPoller, fd: Int): Unit =
@@ -256,31 +262,36 @@ object OpenFile:
 
   private val orphanCloseCb: LibUV.FSCB = (req: Ptr[Byte]) => cleanupRequest(req)
 
-  private def statDeliver(poller: LibUVPoller, cb: Either[Throwable, Long] => Unit): Ptr[Byte] => Unit =
-    req =>
-      val result = LibUV.uv_fs_get_result(req).toInt
-      val outcome: Either[EmileError.IO, Long] =
-        if result < 0 then Left(IOMapping.fromCode(ErrorCode(result)))
-        else Right(LibUV.uv_fs_get_statbuf(req)._8.toLong)
-      CallbackBridge.releaseReq(poller, req)
-      cleanupRequest(req)
-      cb(outcome)
+  private def statCompletion(cb: Either[Throwable, Long] => Unit): RequestCompletion =
+    RequestCompletion(
+      req =>
+        val result = LibUV.uv_fs_get_result(req).toInt
+        if result < 0 then cb(Left(IOMapping.fromCode(ErrorCode(result))))
+        else cb(Right(LibUV.uv_fs_get_statbuf(req)._8.toLong))
+      ,
+      t => cb(Left(EmileError.IO.Unexpected(t)))
+    )
 
-  private def readDeliver(
-    poller: LibUVPoller,
+  // A read into `buffer`: the bytes the worker wrote are copied into an owned Chunk. A one-shot read's
+  // buffer is its own and is wiped once copied; a stream's is reused by its next read.
+  private def readCompletion(
     cb: Either[Throwable, Option[Chunk[Byte]]] => Unit,
-    buf: Ptr[Byte]
-  ): Ptr[Byte] => Unit =
-    req =>
-      val result = LibUV.uv_fs_get_result(req).toInt
-      val outcome: Either[EmileError.IO, Option[Chunk[Byte]]] =
-        if result < 0 then Left(IOMapping.fromCode(ErrorCode(result)))
-        else if result == 0 then Right(None)
-        else Right(Some(Chunk.fromBytePtr(buf, result)))
-      stdlib.free(buf)
-      CallbackBridge.releaseReq(poller, req)
-      cleanupRequest(req)
-      cb(outcome)
+    buffer: NativeBuffer,
+    freeAfter: Boolean
+  ): RequestCompletion =
+    RequestCompletion(
+      req =>
+        val result = LibUV.uv_fs_get_result(req).toInt
+        val outcome: Either[EmileError.IO, Option[Chunk[Byte]]] =
+          if result < 0 then Left(IOMapping.fromCode(ErrorCode(result)))
+          else if result == 0 then Right(None)
+          else Right(Some(Chunk.array(Buffers.view(buffer, result).toArray)))
+        if freeAfter then buffer.free()
+        cb(outcome)
+      ,
+      t => cb(Left(EmileError.IO.Unexpected(t))),
+      buffer
+    )
 
   // reads reuses one buffer across the stream's sequential chunks instead of a malloc per chunk (the
   // one-shot read keeps its own buffer - independent reads cannot share one). The read arm, its deliver,
@@ -288,12 +299,12 @@ object OpenFile:
   // deliver runs after the threadpool worker has finished writing, so freeing there - or at release when
   // no read is in flight - never frees a buffer a worker is still writing. A naive per-stream buffer,
   // freed unconditionally at release, would race that off-loop write; this deferred free closes it.
-  final private class ReadsState(val file: OpenFileState, val buffer: ResizableBuffer):
+  final private class ReadsState(val file: OpenFileState, val buffer: NativeBuffer):
     var reading: Boolean = false // scalafix:ok DisableSyntax.var
     var releasePending: Boolean = false // scalafix:ok DisableSyntax.var
 
   private def readsResource(file: OpenFileState): EffResource[EmileError.IO, ReadsState] =
-    EffResource.make[EmileError.IO, ReadsState](IO(new ReadsState(file, ResizableBuffer(DefaultReadSize))))(
+    EffResource.make[EmileError.IO, ReadsState](IO(new ReadsState(file, Buffers.allocate(DefaultReadSize))))(
       readsRelease
     )
 
@@ -309,53 +320,48 @@ object OpenFile:
         Routing.onOwner(state.file.poller):
           val poller = state.file.poller
           val req = allocRequest()
-          val buf = state.buffer.ensure(DefaultReadSize)
           val bufs = stackalloc[LibUV.Buf]()
-          bufs._1 = buf
+          bufs._1 = Buffers.address(state.buffer, DefaultReadSize)
           bufs._2 = DefaultReadSize.toCSize
-          val rc = LibUV.uv_fs_read(poller.loop, req, state.file.file, bufs, 1.toUInt, -1L, fsCb)
+          Poller.storeReq(poller, req, readsCompletion(state, cb), cancellable = true)
+          val rc = LibUV.uv_fs_read(poller.loop, req, state.file.file, bufs, 1.toUInt, -1L, fsDeliveryCb)
           if rc < 0 then
-            failRequest(req, cb, rc)
+            failRequest(poller, req, cb, rc)
             None
           else
             state.reading = true
-            CallbackBridge.storeReq(poller, req, readsDeliver(state, cb, buf))
             Some(Routing.onOwner(poller)(LibUV.uv_cancel(req): Unit))
       ,
       EmileError.IO.Unexpected(_)
     )
 
-  private def readsDeliver(
-    state: ReadsState,
-    cb: Either[Throwable, Option[Chunk[Byte]]] => Unit,
-    buf: Ptr[Byte]
-  ): Ptr[Byte] => Unit =
-    req =>
-      val result = LibUV.uv_fs_get_result(req).toInt
-      // Copy into the owned Chunk before any free; the reused buffer is overwritten by the next read.
-      val outcome: Either[EmileError.IO, Option[Chunk[Byte]]] =
-        if result < 0 then Left(IOMapping.fromCode(ErrorCode(result)))
-        else if result == 0 then Right(None)
-        else Right(Some(Chunk.fromBytePtr(buf, result)))
+  private def readsCompletion(state: ReadsState, cb: Either[Throwable, Option[Chunk[Byte]]] => Unit): RequestCompletion =
+    def settle(outcome: Either[Throwable, Option[Chunk[Byte]]]): Unit =
       state.reading = false
       // The release deferred the free to here - the worker has finished, so the buffer is now idle.
       if state.releasePending then state.buffer.free()
-      CallbackBridge.releaseReq(state.file.poller, req)
-      cleanupRequest(req)
       cb(outcome)
-
-  private def closeDeliver(poller: LibUVPoller, cb: Either[Throwable, Unit] => Unit): Ptr[Byte] => Unit =
-    req =>
-      CallbackBridge.releaseReq(poller, req)
-      cleanupRequest(req)
-      cb(Right(()))
+    RequestCompletion(
+      req =>
+        val result = LibUV.uv_fs_get_result(req).toInt
+        // Copy into the owned Chunk before any free; the reused buffer is overwritten by the next read.
+        settle(
+          if result < 0 then Left(IOMapping.fromCode(ErrorCode(result)))
+          else if result == 0 then Right(None)
+          else Right(Some(Chunk.array(Buffers.view(state.buffer, result).toArray)))
+        )
+      ,
+      t => settle(Left(EmileError.IO.Unexpected(t))),
+      state.buffer
+    )
+  end readsCompletion
 
   // Loop-to-completion write: uv_fs_write can report a short count when a late error is swallowed
   // (never a benign short write - it retries EINTR and short kernel writes internally), so the
   // remainder is resubmitted until complete; the swallowed error then surfaces on the resubmit, whose
   // fresh attempt returns it. A positioned write advances its offset by the bytes written; a
   // current-position write keeps offset -1.
-  private def writeAll(file: OpenFile, slice: Slice, offset: Long): IO[Unit] =
+  private def writeAll(file: OpenFile, slice: Slice[Read], offset: Long): IO[Unit] =
     if slice.isEmpty then IO.unit
     else
       writeOnce(file, slice, offset).flatMap: written =>
@@ -365,7 +371,7 @@ object OpenFile:
   // One uv_fs_write; the slice is the keep-alive, holding its backing region reachable for the whole
   // in-flight write. The stack bufs array is copied by uv_fs_write during the call, so it need not
   // outlive it.
-  private def writeOnce(file: OpenFile, slice: Slice, offset: Long): IO[Int] =
+  private def writeOnce(file: OpenFile, slice: Slice[Read], offset: Long): IO[Int] =
     fsRequest(file, slice) { req =>
       val bufs = stackalloc[LibUV.Buf]()
       bufs._1 = slice.unsafePtr
@@ -373,12 +379,10 @@ object OpenFile:
       LibUV.uv_fs_write(file.poller.loop, req, file.file, bufs, 1.toUInt, offset, fsDeliveryCb)
     }(intResult)
 
-  // Each chunk's backing array framed as a Slice for the shared write-to-completion path.
+  // Each chunk viewed read-only for the shared write-to-completion path.
   private def writeChunkAt(file: OpenFile, chunk: Chunk[Byte]): Eff[EmileError.IO, Unit] =
     if chunk.isEmpty then Eff.succeed(())
-    else
-      val arr = chunk.toArraySlice
-      Eff.attempt(writeAll(file, Slice.of(arr.values, arr.offset, arr.length), -1L), EmileError.IO.Unexpected(_))
+    else Eff.attempt(writeAll(file, chunk.toSlice, -1L), EmileError.IO.Unexpected(_))
 
   // A result-0-or-typed-error fs op on `file`'s loop.
   private def fsUnit(file: OpenFile)(submit: Ptr[Byte] => Int): Eff[EmileError.IO, Unit] =
@@ -386,32 +390,33 @@ object OpenFile:
 
   // Submit an fs op on `file`'s loop and deliver its typed result. `submit(req)` issues the uv_fs_*
   // call (returning its rc); `interpret(req)` reads the outcome from the completed request, before the
-  // cleanup that frees it. `keepAlive` is held reachable (via the anchored delivery) until the
-  // callback fires - the write buffer especially. Cancellation cancels a still-queued op; its callback
-  // then delivers UV_ECANCELED and reclaims the request like any other completion.
-  private def fsRequest[A](file: OpenFile, keepAlive: AnyRef)(submit: Ptr[Byte] => Int)(
+  // cleanup that frees it. `keepAlive` is held reachable until the callback fires - the write's bytes
+  // especially. Cancellation cancels a still-queued op; its callback then delivers UV_ECANCELED and
+  // the request is reclaimed like any other.
+  private def fsRequest[A](file: OpenFile, keepAlive: Any)(submit: Ptr[Byte] => Int)(
     interpret: Ptr[Byte] => Either[EmileError.IO, A]): IO[A] =
     IO.async[A]: cb =>
       Routing.onOwner(file.poller):
         val req = allocRequest()
+        Poller.storeReq(
+          file.poller,
+          req,
+          RequestCompletion(r => cb(interpret(r)), t => cb(Left(EmileError.IO.Unexpected(t))), keepAlive),
+          cancellable = true
+        )
         val rc = submit(req)
         if rc < 0 then
-          failRequest(req, cb, rc)
+          failRequest(file.poller, req, cb, rc)
           None
-        else
-          val run: Ptr[Byte] => Unit = r =>
-            val outcome = interpret(r)
-            CallbackBridge.releaseReq(file.poller, r)
-            cleanupRequest(r)
-            cb(outcome)
-          CallbackBridge.storeReq(file.poller, req, new FsDelivery(run, keepAlive))
-          Some(Routing.onOwner(file.poller)(LibUV.uv_cancel(req): Unit))
+        else Some(Routing.onOwner(file.poller)(LibUV.uv_cancel(req): Unit))
 
-  // The anchored completion for an fsRequest: its delivery closure, plus the buffer the op borrows,
-  // both kept reachable while the request is outstanding.
-  final private class FsDelivery(val run: Ptr[Byte] => Unit, @scala.annotation.unused val keepAlive: AnyRef)
-
-  private[emile] val fsDeliveryCb: LibUV.FSCB = (req: Ptr[Byte]) => CallbackBridge.loadReq[FsDelivery](req).run(req)
+  // Every filesystem request's callback: its completion reads the result, and the request is then
+  // cleaned up and freed exactly once.
+  private[emile] val fsDeliveryCb: LibUV.FSCB = (req: Ptr[Byte]) =>
+    Poller.enterFinalReq(req)(cleanupRequest(req)) {
+      case completion: RequestCompletion => completion.complete(req)
+      case _ => ()
+    }
 
   // The file's loop, descriptor, and unit-result submission - the seam a raw `uv_fs_*` call reaches,
   // whether from the shared `sendFile` or from the platform's own mode-bits and ownership operations.
@@ -422,8 +427,8 @@ object OpenFile:
   private[emile] def fileUnitOp(file: OpenFile)(submit: Ptr[Byte] => Int): Eff[EmileError.IO, Unit] =
     fsUnit(file)(submit)
 
-  // Keep-alive placeholder for ops that borrow no caller buffer.
-  private val noBuffer: AnyRef = new Object
+  // Keep-alive for ops that borrow no caller buffer.
+  private val noBuffer: Any = RequestCompletion.nothing
 
   private def unitResult(req: Ptr[Byte]): Either[EmileError.IO, Unit] =
     val result = LibUV.uv_fs_get_result(req).toInt
@@ -447,14 +452,6 @@ object OpenFile:
     val req = stdlib.calloc(1.toCSize, LibUV.uv_req_size(LibUV.UV_FS))
     if req == null then throw new OutOfMemoryError("emile: uv_fs_t allocation failed")
     else req
-
-  private def allocReadBuffer(maxBytes: Int): Ptr[Byte] =
-    val buf = stdlib.malloc(maxBytes.toCSize)
-    if buf == null then throw new OutOfMemoryError("emile: read buffer allocation failed")
-    else buf
   // scalafix:on DisableSyntax
-
-  // uv_fs_cb: run the per-request delivery closure stored in the request's data slot.
-  private val fsCb: LibUV.FSCB = (req: Ptr[Byte]) => CallbackBridge.loadReq[Ptr[Byte] => Unit](req).apply(req)
 
 end OpenFile

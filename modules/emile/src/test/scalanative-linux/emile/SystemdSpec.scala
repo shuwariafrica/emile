@@ -27,6 +27,7 @@ import scala.scalanative.runtime.fromRawPtr
 import scala.scalanative.unsafe.*
 import scala.scalanative.unsigned.*
 
+import boilerplate.testkit.fixtures.*
 import cats.effect.IO
 import cats.effect.Resource
 

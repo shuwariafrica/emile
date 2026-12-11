@@ -17,8 +17,6 @@ package emile
 
 import scala.scalanative.libc.errno as libcErrno
 import scala.scalanative.posix.sys.stat
-import scala.scalanative.unsafe.Zone
-import scala.scalanative.unsafe.toCString
 import scala.scalanative.unsigned.*
 
 import boilerplate.effect.Eff
@@ -57,7 +55,8 @@ private[emile] object StreamServerPlatform:
 
   // A path chmod needs no loop thread, so it runs where the caller is.
   private def chmodPath(path: String, permissions: Permissions): Either[EmileError.IO, Unit] =
-    Zone:
-      if stat.chmod(toCString(path), Permissions.unwrap(permissions).toUInt) == 0 then Right(())
+    CTexts.of("socket path", path)(EmileError.IO.InvalidArgument(_)).flatMap { text =>
+      if stat.chmod(text.unsafePtr, Permissions.unwrap(permissions).toUInt) == 0 then Right(())
       else Left(IOMapping.fromCode(ErrorCode(-libcErrno.errno)))
+    }
 end StreamServerPlatform

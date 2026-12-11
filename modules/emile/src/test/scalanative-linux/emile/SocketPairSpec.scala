@@ -15,11 +15,12 @@
  */
 package emile
 
-import scala.compiletime.testing.typeChecks
+import scala.compiletime.testing.typeCheckErrors
 import scala.concurrent.duration.*
 import scala.scalanative.posix.unistd
 
 import boilerplate.effect.Eff
+import boilerplate.testkit.fixtures.*
 import cats.effect.IO
 
 // The pair's kind is what the platform's own local pair really is, which is what decides whether
@@ -56,8 +57,12 @@ final class SocketPairSpec extends EmileSuite:
   }
 
   test("the pair is not typed at Socket[Nothing], which covariance would make an IPCSocket anywhere") {
-    assert(typeChecks("val s: Socket[PairKind] = ???; Socket.pair"), "the pair's own kind is assignable")
-    assert(!typeChecks("val p: EffResource[EmileError.IO, (Socket[Nothing], Socket[Nothing])] = Socket.pair"))
+    assertEquals(
+      typeCheckErrors("val p: boilerplate.effect.EffResource[EmileError.IO, (Socket[PairKind], Socket[PairKind])] = Socket.pair"),
+      Nil
+    )
+    val errors = typeCheckErrors("val p: boilerplate.effect.EffResource[EmileError.IO, (Socket[Nothing], Socket[Nothing])] = Socket.pair")
+    assert(errors.exists(_.message.contains("Found:")), s"Socket[Nothing] was not refused as a type mismatch: ${errors.map(_.message)}")
   }
 
 end SocketPairSpec

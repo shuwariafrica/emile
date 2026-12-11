@@ -15,17 +15,21 @@
  */
 package emile.compress.zlib
 
+import scala.language.experimental.captureChecking
 import scala.scalanative.unsafe.*
 
+import boilerplate.Read
 import boilerplate.Slice
 import boilerplate.effect.Eff
 import boilerplate.effect.EffResource
 import boilerplate.stream.EffPipe
+import boilerplate.stream.toSlice
 import cats.effect.IO
 import fs2.Chunk
 import fs2.Stream
 
 import emile.compress.CompressError
+import emile.compress.Placement
 
 /** Streaming DEFLATE compression over zlib-ng, in the [[Framing]] the parameters select. The
   * Level-1 [[Deflate.compress]] pipe compresses a whole byte stream; the Level-2
@@ -33,28 +37,35 @@ import emile.compress.CompressError
   * 7692 permessage-deflate, which drives [[Deflate.Session.flush]] and [[Deflate.Session.reset]]
   * per message.
   *
-  * Compression of valid input cannot fail, so both surfaces carry an infallible error channel.
+  * Compression of valid input cannot fail, so both surfaces carry an infallible error channel. A
+  * call runs on the calling loop worker when its measured cost for the work it may do is within
+  * about 100 microseconds, and on emile's offload lane otherwise, a session's first call among
+  * them.
   */
 object Deflate:
 
   /** An incremental DEFLATE context bound to one zlib-ng stream. Drive it from a single fibre: the
     * native stream and its output scratch are mutable and hold no internal synchronisation.
     */
-  final class Session private[zlib] (private[zlib] val stream: Ptr[ZngStream], private[zlib] val scratch: Ptr[Byte]):
+  final class Session private[zlib] (
+    private[zlib] val stream: Ptr[ZngStream],
+    private[zlib] val scratch: Ptr[Byte],
+    private[zlib] val placement: Placement
+  ):
 
-    /** Compress `input`, returning whatever output the codec emits now (it may buffer for ratio). */
-    def update(input: Slice): Eff[Nothing, Chunk[Byte]] =
-      IO(Native.deflate(stream, scratch, input, ZConst.NoFlush))
+    // Compresses the bytes `input` views, for the seam.
+    private[zlib] def updateView(input: Slice[Read]): Eff[Nothing, Chunk[Byte]] =
+      Placement.run(placement, input.length.toLong, ends = false)(Native.deflate(stream, scratch, input, ZConst.NoFlush))
 
     /** Flush pending output at a byte boundary with Z_SYNC_FLUSH; the emitted block ends with the
       * `00 00 ff ff` empty stored block RFC 7692 strips.
       */
     def flush: Eff[Nothing, Chunk[Byte]] =
-      IO(Native.deflate(stream, scratch, Slice.of(scratch, 0), ZConst.SyncFlush))
+      Placement.run(placement, 0L, ends = true)(Native.deflate(stream, scratch, Slice.of(scratch, 0), ZConst.SyncFlush))
 
     /** Finish the stream with Z_FINISH, emitting the trailer and any remaining output. */
     def finish: Eff[Nothing, Chunk[Byte]] =
-      IO(Native.deflate(stream, scratch, Slice.of(scratch, 0), ZConst.Finish))
+      Placement.run(placement, 0L, ends = true)(Native.deflate(stream, scratch, Slice.of(scratch, 0), ZConst.Finish))
 
     /** Reset to an empty LZ77 window, so the next message compresses independently of this one -
       * the `no_context_takeover` behaviour RFC 7692 requires.
@@ -62,6 +73,10 @@ object Deflate:
     def reset: Eff[Nothing, Unit] =
       IO { val _ = zlibng.zng_deflateReset(stream) }
   end Session
+
+  /** The [[Session]]'s update, from [[DeflateSeams]]. */
+  object Session:
+    export DeflateSeams.*
 
   /** A DEFLATE compression context, released (freeing the native stream) when the resource closes. */
   def session(params: DeflateParams): EffResource[Nothing, Session] =
@@ -73,7 +88,7 @@ object Deflate:
       Stream
         .resource(session(params).absolve)
         .flatMap: session =>
-          input.chunks.evalMap(chunk => session.update(Native.chunkSlice(chunk))).flatMap(Stream.chunk) ++
+          input.chunks.evalMap(chunk => session.updateView(chunk.toSlice)).flatMap(Stream.chunk) ++
             Stream.eval(session.finish).flatMap(Stream.chunk)
 
   private def acquire(params: DeflateParams): Eff[Nothing, Session] =
@@ -90,7 +105,7 @@ object Deflate:
         )
       )
         .flatMap: code =>
-          if code == ZConst.Ok then IO(new Session(stream, Native.scratch()))
+          if code == ZConst.Ok then IO(new Session(stream, Native.scratch(), Placement.deflate(params.level)))
           else
             IO(Native.freeStream(stream)) *>
               IO.raiseError(CompressError.Unexpected(new IllegalStateException(s"zlib-ng deflateInit2 failed with code $code")))

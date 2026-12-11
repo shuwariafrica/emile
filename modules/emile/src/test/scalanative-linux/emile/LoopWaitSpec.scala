@@ -97,24 +97,24 @@ final class LoopWaitSpec extends FunSuite:
 
   // A host may hold a signal blocked on its threads to take it with sigwait, and SIGPIPE left
   // blocked and pending ends the process the moment it is delivered. Runs `body` with `signum`
-  // blocked on this thread and the counting handler of emile_wait_test.c installed, then lets the
+  // blocked on this thread and the counting handler of emile_signal_test.c installed, then lets the
   // signal through, so a handler that ran inside `body` is told apart from the one run after it.
   private def holdingBlocked(signum: CInt)(body: => Unit): Unit =
-    assertEquals(LoopWaitTest.emile_wait_test_install(signum), 0)
+    assertEquals(SignalTest.emile_signal_test_install(signum), 0)
     try
-      assertEquals(LoopWaitTest.emile_wait_test_mask(signum, 1), 0)
+      assertEquals(SignalTest.emile_signal_test_mask(signum, 1), 0)
       body
     finally
-      LoopWaitTest.emile_wait_test_mask(signum, 0): Unit
-      LoopWaitTest.emile_wait_test_restore(signum): Unit
+      SignalTest.emile_signal_test_mask(signum, 0): Unit
+      SignalTest.emile_signal_test_restore(signum): Unit
 
   // Whether a handler ran during the wait, whether the signal is still pending after it, and
   // whether the handler ran once the thread let it through.
   private def heldThroughWait(signum: CInt): Unit =
-    val handledDuring = LoopWaitTest.emile_wait_test_handled()
-    val pendingAfter = LoopWaitTest.emile_wait_test_pending(signum)
-    assertEquals(LoopWaitTest.emile_wait_test_mask(signum, 0), 0)
-    val handledAfter = LoopWaitTest.emile_wait_test_handled()
+    val handledDuring = SignalTest.emile_signal_test_handled()
+    val pendingAfter = SignalTest.emile_signal_test_pending(signum)
+    assertEquals(SignalTest.emile_signal_test_mask(signum, 0), 0)
+    val handledAfter = SignalTest.emile_signal_test_handled()
     assertEquals(handledDuring, 0, "a handler ran during the wait")
     assert(pendingAfter != 0, "the signal was not pending after the wait")
     assertEquals(handledAfter, 1, "the handler did not run once the thread let the signal through")
@@ -149,11 +149,3 @@ end LoopWaitSpec
 
 private object LoopWaitSpec:
   val ignoreCb: LibUV.SignalCB = (_: Ptr[Byte], _: Int) => ()
-
-@extern
-private object LoopWaitTest:
-  def emile_wait_test_install(signum: CInt): CInt = extern
-  def emile_wait_test_restore(signum: CInt): CInt = extern
-  def emile_wait_test_handled(): CInt = extern
-  def emile_wait_test_mask(signum: CInt, block: CInt): CInt = extern
-  def emile_wait_test_pending(signum: CInt): CInt = extern

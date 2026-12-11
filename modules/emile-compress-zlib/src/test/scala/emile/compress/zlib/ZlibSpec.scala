@@ -15,18 +15,26 @@
  */
 package emile.compress.zlib
 
+import scala.annotation.internal.sharable
+
 import boilerplate.Slice
 import boilerplate.effect.Eff
 import cats.effect.IO
+import cats.effect.unsafe.IORuntime
 import fs2.Stream
 
+import emile.Emile
+import emile.LoopConfig
 import emile.compress.Budget
 import emile.compress.CompressError
 
 // Round-trips both surfaces across all three framings and several levels, and exercises the guard
 // arms, the corrupt/truncated failures, and the RFC 7692 raw-deflate substrate (sync-flush tail and
-// per-message reset) that jenga's permessage-deflate rides.
+// per-message reset) that WebSocket's permessage-deflate rides.
 final class ZlibSpec extends munit.CatsEffectSuite:
+
+  // A codec places its heavy calls on emile's offload lane, which only emile's runtime has.
+  implicit override lazy val munitIORuntime: IORuntime = ZlibSpec.runtime
 
   private def sample(size: Int): Array[Byte] =
     Array.tabulate(size)(i => (32 + (i * 31 + (i / 7)) % 90).toByte)
@@ -40,7 +48,9 @@ final class ZlibSpec extends munit.CatsEffectSuite:
   private val framings: List[(String, Framing)] =
     List("zlib" -> Framing.Zlib, "gzip" -> Framing.Gzip, "raw" -> Framing.raw(15))
 
-  for (name, framing) <- framings; level <- List(1, 6, 9) do
+  // Level 1 is a setting the placement rule keeps on the loop once a session runs, 9 one it sends a
+  // large call of to the lane.
+  for (name, framing) <- framings; level <- List(1, 9) do
     test(s"pipe round-trip: $name framing, level $level") {
       val data = sample(20000)
       deflated(DeflateParams(framing, level), data)
@@ -82,13 +92,28 @@ final class ZlibSpec extends munit.CatsEffectSuite:
     }
   }
 
-  test("budget: a small ceiling aborts a highly compressible stream mid-decode") {
+  // The ceiling is the decoder's own: the bomb, fed in small chunks so earlier calls hand on their
+  // output, is refused before the output past the ceiling exists, not after.
+  test("budget: a small ceiling refuses a highly compressible stream before emitting past it") {
     val data = Array.fill(1 << 20)(0.toByte)
     deflated(DeflateParams.default, data).flatMap { compressed =>
-      inflated(InflateParams(Framing.Zlib, Budget.bytes(1024)), compressed).attempt.map {
-        case Left(_: CompressError.BudgetExceeded) => ()
-        case other => fail(s"expected BudgetExceeded, got $other")
-      }
+      val emitted = new java.util.concurrent.atomic.AtomicLong(0L)
+      Stream
+        .emits(compressed)
+        .chunkLimit(64)
+        .flatMap(Stream.chunk)
+        .through(Inflate.decompress(InflateParams(Framing.Zlib, Budget.bytes(1024))))
+        .chunks
+        .evalTap(chunk => Eff.suspend(emitted.addAndGet(chunk.size.toLong): Unit))
+        .compile
+        .drain
+        .absolve
+        .attempt
+        .map {
+          case Left(_: CompressError.BudgetExceeded) =>
+            assert(emitted.get() <= 1024L, s"${emitted.get()} bytes emitted under a 1024-byte ceiling")
+          case other => fail(s"expected BudgetExceeded, got $other")
+        }
     }
   }
 
@@ -161,3 +186,11 @@ final class ZlibSpec extends munit.CatsEffectSuite:
     withReset *> withoutReset
   }
 end ZlibSpec
+
+object ZlibSpec:
+  // One emile runtime for the suite, which synchronises its own state; a shutdown hook releases it
+  // when the test binary exits.
+  @sharable lazy val runtime: IORuntime =
+    val rt = Emile.unsafeRuntime(LoopConfig.default)
+    java.lang.Runtime.getRuntime.addShutdownHook(new Thread(() => rt.shutdown(), "emile-test-shutdown"))
+    rt

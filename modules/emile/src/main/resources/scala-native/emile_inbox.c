@@ -1,4 +1,4 @@
-/* The Inbox crossing: a bounded, length-prefixed byte ring a host thread posts into and the owning
+/* The CInbox crossing: a bounded, length-prefixed byte ring a host thread posts into and the owning
  * libuv loop drains. It is C on both sides on purpose - a thread the Scala Native runtime did not
  * create must never execute Scala, so the whole post path, including the wake, stays below it. */
 /* Portable across the OS families through libuv's own primitives; glibc and musl hide
@@ -30,19 +30,16 @@ struct emile_inbox {
   size_t max_msg;
 };
 
-emile_inbox* emile_inbox_create(void* async, size_t cap, size_t max_msg) {
+/* `data` is the ring's `cap` bytes, which Scala owns and keeps until after emile_inbox_free: the
+ * loop lends views of it, so it is memory the collector manages. */
+emile_inbox* emile_inbox_create(void* async, unsigned char* data, size_t cap, size_t max_msg) {
   emile_inbox* q = (emile_inbox*)calloc(1, sizeof(emile_inbox));
   if (!q) return NULL;
   if (uv_mutex_init(&q->m) != 0) {
     free(q);
     return NULL;
   }
-  q->data = (unsigned char*)malloc(cap);
-  if (!q->data) {
-    uv_mutex_destroy(&q->m);
-    free(q);
-    return NULL;
-  }
+  q->data = data;
   q->cap = cap;
   q->async = async;
   q->max_msg = max_msg;
@@ -136,6 +133,5 @@ void emile_inbox_close(emile_inbox* q) {
 
 void emile_inbox_free(emile_inbox* q) {
   uv_mutex_destroy(&q->m);
-  free(q->data);
   free(q);
 }

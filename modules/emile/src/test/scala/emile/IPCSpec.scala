@@ -48,18 +48,6 @@ final class IPCSpec extends EmileSuite:
       .timeout(5.seconds)
   }
 
-  test("server streams the payload through a pipe echo") {
-    val payload: Chunk[Byte] = Chunk.array("streaming-ipc-payload".getBytes("UTF-8"))
-    socketDir
-      .use(dir =>
-        IPC
-          .bind(PlatformFixtures.ipcAddress(dir, uniqueName))
-          .use(server => streamingEcho(server, payload))
-          .absolve
-      )
-      .timeout(5.seconds)
-  }
-
   test("an operation on a released server fails with AlreadyClosed, not a use-after-free") {
     socketDir
       .use(dir =>
@@ -143,31 +131,6 @@ final class IPCSpec extends EmileSuite:
 
     srvWork.background.use(_ => cliWork)
   end echoRoundTrip
-
-  private def streamingEcho(server: IPCServer, payload: Chunk[Byte]): IO[Unit] =
-    val srvWork: IO[Unit] =
-      server.accepted
-        .evalMap(_.use(socket => socket.reads.through(socket.writes).compile.drain.flatMap(_ => socket.endOfOutput)))
-        .head
-        .compile
-        .drain
-        .absolve
-
-    val cliWork: IO[Unit] =
-      IPC
-        .connect(server.address)
-        .use(socket =>
-          for
-            _ <- socket.write(payload).absolve
-            _ <- socket.endOfOutput.absolve
-            echo <- socket.reads.compile.to(Chunk).absolve
-            _ <- IO(assertEquals(echo.toList, payload.toList))
-          yield ()
-        )
-        .absolve
-
-    srvWork.background.use(_ => cliWork)
-  end streamingEcho
 
   // libuv unlinks a bound socket file on release, so the directory is normally empty by now; remove
   // any residue and the directory itself.

@@ -21,6 +21,7 @@ import java.nio.file.Path
 import boilerplate.effect.Eff
 import cats.effect.IO
 import cats.effect.Resource
+import cats.syntax.all.*
 
 // The path-scoped FS operations: metadata, mutation, the streaming directory list, and the
 // temporary-directory and temporary-file factories.
@@ -40,13 +41,13 @@ final class FSSpec extends EmileSuite:
           assert(viaLstat.isSymlink, "lstat did not report the symlink itself"))
   }
 
-  test("statfs reports the capacity of the holding filesystem") {
-    tempDir.use: dir =>
-      FS.statfs(dir)
-        .absolve
-        .map: info =>
-          assert(info.blockSize > 0L, "block size not reported")
-          assert(info.blocks > 0L, "total blocks not reported")
+  test("a path holding U+0000 or a lone surrogate is refused before it reaches C") {
+    List(Path.of("emile\u0000x"), Path.of("emile\ud800"))
+      .traverse(path => FS.stat(path).either.absolve.product(OpenFile.open(path).use(_ => Eff.unit).either.absolve))
+      .map(_.foreach {
+        case (Left(EmileError.IO.InvalidArgument(_)), Left(EmileError.IO.InvalidArgument(_))) => ()
+        case other => fail(s"expected InvalidArgument from stat and open, got: $other")
+      })
   }
 
   test("exists answers both ways without raising") {

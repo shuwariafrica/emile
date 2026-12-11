@@ -17,6 +17,9 @@ package emile
 
 import java.nio.file.Files
 import java.nio.file.Path
+import scala.scalanative.posix.unistd
+import scala.scalanative.unsafe.*
+import scala.scalanative.unsigned.*
 
 import boilerplate.Slice
 import cats.effect.IO
@@ -27,6 +30,7 @@ import cats.effect.Resource
 final class FSLinuxSpec extends EmileSuite:
 
   test("access reports the read and write bits of a read-only file") {
+    assume(unistd.geteuid() != 0.toUInt, "root writes a file whatever its mode")
     tempDir.use: dir =>
       val path = dir.resolve("readonly.txt")
       IO.blocking(Files.write(path, "x".getBytes("UTF-8")): Unit) *>
@@ -57,6 +61,23 @@ final class FSLinuxSpec extends EmileSuite:
         .map(status => assertEquals(status.permissions, Permissions.ownerOnly))
   }
 
+  // The record is the kernel's own, read in emile's C; the fields compared are the filesystem's shape,
+  // which other writers on it do not move, and the counts are checked for consistency.
+  test("statfs reports the kernel's record for the holding filesystem, every field") {
+    tempDir.use: dir =>
+      FS.statfs(dir)
+        .absolve
+        .map: info =>
+          val kernel = stackalloc[CUnsignedLongLong](4)
+          assertEquals(Zone(FSTest.emile_fs_test_statfs(toCString(dir.toString), kernel)), 0)
+          assertEquals(
+            List(info.fsType, info.blockSize, info.blocks, info.fragmentSize),
+            List(kernel(0), kernel(1), kernel(2), kernel(3)).map(_.toLong)
+          )
+          assert(info.blocksAvailable <= info.blocksFree && info.blocksFree <= info.blocks, s"block counts: $info")
+          assert(info.filesFree <= info.files, s"file counts: $info")
+  }
+
   test("copy refuses an existing destination without overwrite") {
     tempDir.use: dir =>
       val src = dir.resolve("src.bin")
@@ -80,3 +101,8 @@ final class FSLinuxSpec extends EmileSuite:
     Files.deleteIfExists(path): Unit
 
 end FSLinuxSpec
+
+// emile_fs_test.c.
+@extern
+private object FSTest:
+  def emile_fs_test_statfs(path: CString, out: Ptr[CUnsignedLongLong]): CInt = extern

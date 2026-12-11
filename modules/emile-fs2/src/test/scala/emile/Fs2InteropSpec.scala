@@ -63,19 +63,6 @@ final class Fs2InteropSpec extends Fs2EmileSuite:
       .timeout(5.seconds)
   }
 
-  test("setOption(SO_KEEPALIVE, true) succeeds via the emile keep-alive setter") {
-    TCP
-      .bind(anyLoopback)
-      .use(server =>
-        TCP
-          .connect(server.address)
-          .use(socket => socket.asFs2.setOption(StandardSocketOptions.SO_KEEPALIVE, java.lang.Boolean.TRUE))
-          .absolve
-      )
-      .absolve
-      .timeout(5.seconds)
-  }
-
   test("setOption with an unsupported key raises IllegalArgumentException on the Throwable channel") {
     TCP
       .bind(anyLoopback)

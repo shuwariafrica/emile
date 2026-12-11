@@ -15,6 +15,7 @@
  */
 package emile
 
+import java.util.concurrent.atomic.AtomicBoolean
 import scala.concurrent.duration.*
 import scala.scalanative.libc.errno as libcErrno
 import scala.scalanative.libc.stdlib as libcStdlib
@@ -68,22 +69,43 @@ final class SystemdActivationSpec extends EmileSuite:
       .timeout(5.seconds)
   }
 
-  test("an activated process claims its descriptors close-on-exec and leaves the environment clear") {
+  // The claim is once per process and leaves the environment as it found it, so a host's own reader of
+  // LISTEN_* still sees it; children are kept from inheriting it by the spawn instead.
+  test("an activated process claims its descriptors close-on-exec once, and leaves the environment as it was") {
+    val claim = new AtomicBoolean(false)
     listeningFd
       .use(fd =>
         IO(activate(count = 1, names = "emile-listener"))
-          .flatMap(_ => Systemd.listenFdsFrom(fd).absolve)
-          .flatMap(claimed => Systemd.listenFdsFrom(fd).absolve.map(second => (claimed, second)))
+          .flatMap(_ => Systemd.listenFdsFrom(fd, claim).absolve)
+          .flatMap(claimed => Systemd.listenFdsFrom(fd, claim).absolve.map(second => (claimed, second)))
           .map { (claimed, second) =>
-            assertEquals(claimed, List(Systemd.ActivatedFd(fd, Some("emile-listener"))))
+            assertEquals(claimed, List(Systemd.ActivatedFd(fd, Some("emile-listener"), TcpListener)))
             assert((fcntl.fcntl(fd, fcntl.F_GETFD, 0) & fcntl.FD_CLOEXEC) != 0, "the claimed descriptor is close-on-exec")
-            assert(environment("LISTEN_PID").isEmpty, "LISTEN_PID is removed")
-            assert(environment("LISTEN_FDS").isEmpty, "LISTEN_FDS is removed")
-            assert(environment("LISTEN_FDNAMES").isEmpty, "LISTEN_FDNAMES is removed")
             assertEquals(second, Nil, "the descriptors are claimed once")
+            assertEquals(environment("LISTEN_PID"), Some(unistd.getpid().toString), "LISTEN_PID changed")
+            assertEquals(environment("LISTEN_FDS"), Some("1"), "LISTEN_FDS changed")
+            assertEquals(environment("LISTEN_FDNAMES"), Some("emile-listener"), "LISTEN_FDNAMES changed")
           }
-          .guarantee(IO(unistd.close(fd): Unit))
+          .guarantee(IO { clearActivation(); unistd.close(fd): Unit })
       )
+      .timeout(10.seconds)
+  }
+
+  test("a child inheriting the environment carries none of the activation variables") {
+    IO(activate(count = 1, names = "emile-listener"))
+      .flatMap(_ =>
+        Process
+          .spawn(
+            ProcessConfig(
+              "/bin/sh",
+              List("-c", "printf %s \"${LISTEN_PID-}${LISTEN_FDS-}${LISTEN_FDNAMES-}\"; printf :%s \"$PATH\"")
+            ).ignoreStdin.ignoreStderr
+          )
+          .use(p => p.stdout.reads.compile.toList.map(bytes => new String(bytes.toArray, "UTF-8")))
+          .absolve
+      )
+      .map(out => assert(out.startsWith(":") && out.length > 1, s"the child saw activation variables, or no PATH: $out"))
+      .guarantee(IO(clearActivation()))
       .timeout(10.seconds)
   }
 
@@ -91,16 +113,16 @@ final class SystemdActivationSpec extends EmileSuite:
     listeningFd
       .use(fd =>
         IO(activate(count = 1, names = "unknown"))
-          .flatMap(_ => Systemd.listenFdsFrom(fd).absolve)
-          .map(claimed => assertEquals(claimed, List(Systemd.ActivatedFd(fd, None))))
-          .guarantee(IO(unistd.close(fd): Unit))
+          .flatMap(_ => Systemd.listenFdsFrom(fd, new AtomicBoolean(false)).absolve)
+          .map(claimed => assertEquals(claimed, List(Systemd.ActivatedFd(fd, None, TcpListener))))
+          .guarantee(IO { clearActivation(); unistd.close(fd): Unit })
       )
       .timeout(10.seconds)
   }
 
   test("a descriptor this process does not hold fails with the platform's own code") {
     IO(activate(count = 1, names = "absent"))
-      .flatMap(_ => Systemd.listenFdsFrom(UnheldFd).either.absolve)
+      .flatMap(_ => Systemd.listenFdsFrom(UnheldFd, new AtomicBoolean(false)).either.absolve)
       .map {
         case Left(EmileError.IO.System(code)) => assertEquals(code, ErrorCode.EBADF)
         case other => fail(s"expected the typed EBADF, got: $other")
@@ -108,6 +130,10 @@ final class SystemdActivationSpec extends EmileSuite:
       .guarantee(IO(clearActivation()))
       .timeout(10.seconds)
   }
+
+  // What the claim reads a listening IPv4 TCP socket as.
+  private val TcpListener: DescriptorKind.Open =
+    DescriptorKind.Socket(SocketFamily.IPv4(IPProtocol.TCP), SocketType.Stream, listening = true)
 
   // FFI: a raw listening socket, standing in for one a service manager would have passed, and the
   // environment the manager would have set alongside it.
@@ -142,7 +168,7 @@ final class SystemdActivationSpec extends EmileSuite:
       val fd = posixSocket.socket(posixSocket.AF_INET, posixSocket.SOCK_STREAM, 0)
       assert(fd >= 0, s"socket: ${libcErrno.errno}")
       val sockaddr = scala.scalanative.libc.stdlib.calloc(1.toCSize, SockAddr.storageSize.toCSize)
-      SockAddr.write(SocketAddress(ipv4"127.0.0.1", Port.fromInt(0).get), sockaddr)
+      assertEquals(SockAddr.write(SocketAddress(ipv4"127.0.0.1", Port.fromInt(0).get), sockaddr), Right(()))
       // bind wants the length of the family's own sockaddr, not the storage union's.
       val bound = posixSocket.bind(fd, sockaddr.asInstanceOf[Ptr[posixSocket.sockaddr]], SockAddrInSize.toUInt)
       scala.scalanative.libc.stdlib.free(sockaddr)
