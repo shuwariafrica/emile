@@ -33,7 +33,7 @@ object Strategy:
   * (0..9), the `memLevel` state-memory trade (1..9), and the [[Strategy]]. Build through
   * [[DeflateParams$ DeflateParams]] - [[DeflateParams.default]] is a balanced streaming preset.
   */
-final case class DeflateParams private (framing: Framing, level: Int, memLevel: Int, strategy: Strategy)
+final case class DeflateParams private (framing: Framing, level: Int, memLevel: Int, strategy: Strategy) derives CanEqual
 
 /** Factories and the preset for [[DeflateParams]]. */
 object DeflateParams:
@@ -53,5 +53,4 @@ object DeflateParams:
     require(memLevel >= 1 && memLevel <= 9, s"memLevel must be in 1..9, was $memLevel")
     new DeflateParams(framing, level, memLevel, strategy)
 
-  given CanEqual[DeflateParams, DeflateParams] = CanEqual.derived
 end DeflateParams

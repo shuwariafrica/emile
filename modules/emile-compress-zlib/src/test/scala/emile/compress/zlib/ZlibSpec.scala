@@ -16,13 +16,12 @@
 package emile.compress.zlib
 
 import boilerplate.Slice
-import boilerplate.effect.EffIO
+import boilerplate.effect.Eff
 import cats.effect.IO
 import fs2.Stream
 
 import emile.compress.Budget
 import emile.compress.CompressError
-import emile.widen
 
 // Round-trips both surfaces across all three framings and several levels, and exercises the guard
 // arms, the corrupt/truncated failures, and the RFC 7692 raw-deflate substrate (sync-flush tail and
@@ -64,7 +63,6 @@ final class ZlibSpec extends munit.CatsEffectSuite:
       .flatMap(compressed =>
         Inflate
           .session(InflateParams(Framing.Zlib, Budget.unlimited))
-          .widen[CompressError]
           .use(session => session.update(Slice.of(compressed.toArray)))
           .absolve
       )
@@ -136,7 +134,7 @@ final class ZlibSpec extends munit.CatsEffectSuite:
           for
             _ <- session.update(Slice.of(message))
             _ <- session.flush
-            _ <- if reset then session.reset else EffIO.succeed(())
+            _ <- if reset then session.reset else Eff.succeed(())
             _ <- session.update(Slice.of(message))
             second <- session.flush
           yield second.toVector
@@ -146,7 +144,6 @@ final class ZlibSpec extends munit.CatsEffectSuite:
     def decodeAlone(block: Vector[Byte]): IO[Either[Throwable, Vector[Byte]]] =
       Inflate
         .session(InflateParams(Framing.raw(15), Budget.unlimited))
-        .widen[CompressError]
         .use(session => session.update(Slice.of(block.toArray)))
         .absolve
         .map(_.toVector)

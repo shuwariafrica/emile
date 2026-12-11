@@ -21,7 +21,6 @@ import fs2.Stream
 
 import emile.compress.Budget
 import emile.compress.CompressError
-import emile.widen
 
 // Round-trips both surfaces across several levels, exercises the budget guard arms and the
 // corrupt/truncated failures, and proves the windowLogMax memory cap refuses an over-large window.
@@ -62,7 +61,6 @@ final class ZstdSpec extends munit.CatsEffectSuite:
       .flatMap(bytes =>
         Decoder
           .session(ZstdDecodeParams(Budget.unlimited))
-          .widen[CompressError]
           .use(session => session.update(Slice.of(bytes.toArray)))
           .absolve
       )

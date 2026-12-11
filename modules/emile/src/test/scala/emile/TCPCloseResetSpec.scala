@@ -17,14 +17,14 @@ package emile
 
 import scala.concurrent.duration.*
 
-import boilerplate.effect.EffIO
+import boilerplate.effect.Eff
 import cats.effect.IO
 import com.comcast.ip4s.IpAddress
 import com.comcast.ip4s.Ipv4Address
 import com.comcast.ip4s.Port
 import com.comcast.ip4s.SocketAddress
 
-// Covers [[Socket.closeReset]] - the abortive RST close, from both the closing side (the socket is
+// Covers `Socket.closeReset` - the abortive RST close, from both the closing side (the socket is
 // closed afterwards) and the peer's side (it observes a reset, not a clean end of stream).
 final class TCPCloseResetSpec extends EmileSuite:
 
@@ -34,8 +34,7 @@ final class TCPCloseResetSpec extends EmileSuite:
   test("closeReset closes the socket; a subsequent operation is AlreadyClosed") {
     TCP
       .bind(anyLoopback)
-      .widen[EmileError]
-      .use(server => EffIO.liftF(resetThenReadClosed(server)))
+      .use(server => resetThenReadClosed(server))
       .absolve
       .timeout(5.seconds)
   }
@@ -43,8 +42,7 @@ final class TCPCloseResetSpec extends EmileSuite:
   test("closeReset resets the connection; the peer's read stream ends with ConnectionReset") {
     TCP
       .bind(anyLoopback)
-      .widen[EmileError]
-      .use(server => EffIO.liftF(peerSeesReset(server)))
+      .use(server => peerSeesReset(server))
       .absolve
       .timeout(5.seconds)
   }
@@ -52,8 +50,7 @@ final class TCPCloseResetSpec extends EmileSuite:
   test("closeReset terminates a concurrent in-flight read with AlreadyClosed rather than hanging it") {
     TCP
       .bind(anyLoopback)
-      .widen[EmileError]
-      .use(server => EffIO.liftF(resetTerminatesRead(server)))
+      .use(server => resetTerminatesRead(server))
       .absolve
       .timeout(5.seconds)
   }
@@ -61,17 +58,14 @@ final class TCPCloseResetSpec extends EmileSuite:
   private def resetThenReadClosed(server: TCPServer): IO[Unit] =
     TCP
       .connect(server.address)
-      .widen[EmileError]
       .use(socket =>
-        EffIO.liftF(
-          for
-            _ <- socket.closeReset.absolve
-            after <- socket.read(10).either
-            _ <- IO(after match
-                   case Left(EmileError.IO.AlreadyClosed) => ()
-                   case other => fail(s"expected AlreadyClosed after closeReset, got: $other"))
-          yield ()
-        )
+        for
+          _ <- socket.closeReset.absolve
+          after <- socket.read(10).either.absolve
+          _ <- IO(after match
+                 case Left(EmileError.IO.AlreadyClosed) => ()
+                 case other => fail(s"expected AlreadyClosed after closeReset, got: $other"))
+        yield ()
       )
       .absolve
 
@@ -81,16 +75,16 @@ final class TCPCloseResetSpec extends EmileSuite:
     IO.deferred[Unit].flatMap { accepted =>
       val peer: IO[Either[EmileError.IO, Unit]] =
         server.accepted
-          .evalMap(_.use(socket => EffIO.liftF(accepted.complete(()).void).flatMap(_ => socket.reads.compile.drain)))
+          .evalMap(_.use(socket => accepted.complete(()).void.flatMap(_ => socket.reads.compile.drain.absolve)))
           .head
           .compile
           .drain
           .either
+          .absolve
       val client: IO[Unit] =
         TCP
           .connect(server.address)
-          .widen[EmileError]
-          .use(socket => EffIO.liftF(accepted.get).flatMap(_ => socket.closeReset))
+          .use(socket => accepted.get.flatMap(_ => socket.closeReset.absolve))
           .absolve
       peer
         .both(client)
@@ -107,24 +101,21 @@ final class TCPCloseResetSpec extends EmileSuite:
   private def resetTerminatesRead(server: TCPServer): IO[Unit] =
     IO.deferred[Unit].flatMap { accepted =>
       val hold: IO[Unit] =
-        server.accepted.evalMap(_.use(_ => EffIO.liftF(accepted.complete(()).void *> IO.never[Unit]))).head.compile.drain.absolve
+        server.accepted.evalMap(_.use(_ => accepted.complete(()).void *> IO.never[Unit])).head.compile.drain.absolve
       hold.background.use(_ =>
         TCP
           .connect(server.address)
-          .widen[EmileError]
           .use(socket =>
-            EffIO.liftF(
-              for
-                _ <- accepted.get
-                blocked <- socket.read(4096).either.start
-                _ <- IO.sleep(150.millis)
-                _ <- socket.closeReset.absolve
-                result <- blocked.joinWithNever.timeout(3.seconds)
-                _ <- IO(
-                       assertEquals(result, Left(EmileError.IO.AlreadyClosed): Either[EmileError.IO, Option[fs2.Chunk[Byte]]])
-                     )
-              yield ()
-            )
+            for
+              _ <- accepted.get
+              blocked <- socket.read(4096).either.absolve.start
+              _ <- IO.sleep(150.millis)
+              _ <- socket.closeReset.absolve
+              result <- blocked.joinWithNever.timeout(3.seconds)
+              _ <- IO(
+                     assertEquals(result, Left(EmileError.IO.AlreadyClosed): Either[EmileError.IO, Option[fs2.Chunk[Byte]]])
+                   )
+            yield ()
           )
           .absolve
       )

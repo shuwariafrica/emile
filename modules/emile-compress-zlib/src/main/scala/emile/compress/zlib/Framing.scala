@@ -21,7 +21,7 @@ package emile.compress.zlib
   * window - the mode RFC 7692 permessage-deflate rides. Construct [[Framing.Raw]] through
   * [[Framing$ Framing]].
   */
-sealed trait Framing
+sealed trait Framing derives CanEqual
 
 /** The [[Framing]] cases and the validated [[Framing.raw]] factory. */
 object Framing:
@@ -46,8 +46,6 @@ object Framing:
   def raw(windowBits: Int): Framing =
     require(windowBits >= 8 && windowBits <= 15, s"raw windowBits must be in 8..15, was $windowBits")
     new Raw(windowBits)
-
-  given CanEqual[Framing, Framing] = CanEqual.derived
 
   // The signed windowBits argument to zng_{deflate,inflate}Init2: positive for a zlib wrapper, +16
   // for gzip, negative for raw.

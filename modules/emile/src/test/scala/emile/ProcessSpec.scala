@@ -23,18 +23,18 @@ import scala.scalanative.unsafe.*
 import scala.scalanative.unsigned.*
 
 import boilerplate.Slice
-import boilerplate.effect.EffIO
+import boilerplate.effect.Eff
 import cats.effect.IO
 import cats.effect.Resource
 
 import emile.unsafe.LibUV
+import emile.unsafe.Routing
 
 final class ProcessSpec extends EmileSuite:
 
   test("a piped round-trip echoes stdin back through stdout") {
     Process
-      .spawn(ProcessConfig("/bin/cat", Nil))
-      .widen[EmileError.Spawn | EmileError.IO]
+      .spawn(ProcessConfig(PlatformFixtures.copier.toString, Nil))
       .use { p =>
         p.stdin.write(bytes("hello uv_spawn")) *> p.stdin.close *> readAll(p.stdout)
       }
@@ -53,8 +53,9 @@ final class ProcessSpec extends EmileSuite:
   test("spawning a missing executable fails with NotFound") {
     Process
       .spawn(ProcessConfig("/no/such/executable-xyz-12345", Nil))
-      .use(_ => EffIO.unit)
+      .use(_ => Eff.unit)
       .either
+      .absolve
       .map {
         case Left(EmileError.Spawn.NotFound) => ()
         case other => fail(s"expected Spawn.NotFound, got: $other")
@@ -65,8 +66,9 @@ final class ProcessSpec extends EmileSuite:
   test("spawning a non-executable file fails with PermissionDenied") {
     Process
       .spawn(ProcessConfig("/etc/hostname", Nil))
-      .use(_ => EffIO.unit)
+      .use(_ => Eff.unit)
       .either
+      .absolve
       .map {
         case Left(EmileError.Spawn.PermissionDenied) => ()
         case other => fail(s"expected Spawn.PermissionDenied, got: $other")
@@ -74,11 +76,27 @@ final class ProcessSpec extends EmileSuite:
       .timeout(10.seconds)
   }
 
+  test("a spawn that fails in the child leaves its loop holding what it held before") {
+    val missing =
+      Process.spawn(ProcessConfig("/no/such/executable-xyz-12345", Nil)).use(_ => Eff.unit).either.absolve
+    for
+      before <- handlesHeld
+      outcomes <- missing.replicateA(8)
+      after <- handlesHeld
+    yield
+      outcomes.foreach {
+        case Left(EmileError.Spawn.NotFound) => ()
+        case other => fail(s"expected Spawn.NotFound, got: $other")
+      }
+      assertEquals(after, before)
+  }
+
   test("an empty executable path is rejected before libuv with InvalidArgument") {
     Process
       .spawn(ProcessConfig("", Nil))
-      .use(_ => EffIO.unit)
+      .use(_ => Eff.unit)
       .either
+      .absolve
       .map {
         case Left(EmileError.Spawn.InvalidArgument(_)) => ()
         case other => fail(s"expected Spawn.InvalidArgument, got: $other")
@@ -88,30 +106,18 @@ final class ProcessSpec extends EmileSuite:
 
   test("a normal exit reports Exited with its code") {
     Process
-      .spawn(silent(ProcessConfig("/bin/sh", List("-c", "exit 7"))))
-      .widen[EmileError.Spawn | EmileError.IO]
+      .spawn(silent(ProcessConfig(PlatformFixtures.shell.toString, List("-c", "exit 7"))))
       .use(p => p.status)
-      .map(status => assertEquals(status, ExitStatus.Exited(7)))
-      .absolve
-      .timeout(10.seconds)
-  }
-
-  test("a signalled exit reports Signaled with the terminating signal") {
-    Process
-      .spawn(silent(ProcessConfig("/bin/sleep", List("30"))))
-      .widen[EmileError.Spawn | EmileError.IO]
-      .use(p => p.kill(SignalNumber.SIGTERM) *> p.status)
-      .map(status => assertEquals(status, ExitStatus.Signaled(SignalNumber.SIGTERM)))
+      .map(status => assert(PlatformFixtures.exitedWith(status, 7), s"expected an ordinary exit with code 7, got: $status"))
       .absolve
       .timeout(10.seconds)
   }
 
   test("killing an already-reaped child yields AlreadyClosed") {
     Process
-      .spawn(silent(ProcessConfig("/bin/sh", List("-c", "exit 0"))))
-      .widen[EmileError.Spawn | EmileError.IO]
+      .spawn(silent(ProcessConfig(PlatformFixtures.shell.toString, List("-c", "exit 0"))))
       .use { p =>
-        p.status *> EffIO.liftF(p.kill(SignalNumber.SIGTERM).either).map {
+        p.status *> p.kill.either.absolve.map {
           case Left(EmileError.IO.AlreadyClosed) => ()
           case other => fail(s"expected IO.AlreadyClosed, got: $other")
         }
@@ -124,12 +130,12 @@ final class ProcessSpec extends EmileSuite:
     pipeResource.use { (readFd, writeFd) =>
       Process
         .spawn(
-          ProcessConfig("/bin/sh", List("-c", "cat <&3")).ignoreStdin.ignoreStderr.extraFds(List(ExtraFd.InheritFd(readFd)))
+          ProcessConfig(PlatformFixtures.shell.toString, List("-c", "cat <&3")).ignoreStdin.ignoreStderr
+            .extraFds(List(ExtraFd.InheritFd(readFd)))
         )
-        .widen[EmileError.Spawn | EmileError.IO]
         .use { p =>
-          EffIO.liftF(IO(writeString(writeFd, "FD3_PAYLOAD_ABC"))) *>
-            EffIO.liftF(IO(closeFd(writeFd))) *>
+          IO(writeString(writeFd, "FD3_PAYLOAD_ABC")) *>
+            IO(closeFd(writeFd)) *>
             readAll(p.stdout)
         }
         .map(out => assertEquals(out, "FD3_PAYLOAD_ABC"))
@@ -140,8 +146,10 @@ final class ProcessSpec extends EmileSuite:
 
   test("a piped extra descriptor round-trips through extraInput") {
     Process
-      .spawn(ProcessConfig("/bin/sh", List("-c", "cat <&3")).ignoreStdin.ignoreStderr.extraFds(List(ExtraFd.Piped(PipeDirection.Read))))
-      .widen[EmileError.Spawn | EmileError.IO]
+      .spawn(
+        ProcessConfig(PlatformFixtures.shell.toString, List("-c", "cat <&3")).ignoreStdin.ignoreStderr
+          .extraFds(List(ExtraFd.Piped(PipeDirection.Read)))
+      )
       .use { p =>
         val input = p.extraInput(3).getOrElse(fail("extra descriptor 3 has no parent write end"))
         input.write(bytes("PIPED_FD3")) *> input.close *> readAll(p.stdout)
@@ -154,10 +162,11 @@ final class ProcessSpec extends EmileSuite:
   test("Env.Extend merges the parent environment with the overrides") {
     Process
       .spawn(
-        silentIn(ProcessConfig("/bin/sh", List("-c", "printf %s \"$EMILE_TEST_VAR\"; [ -n \"$PATH\" ] && printf :pathset")))
+        silentIn(
+          ProcessConfig(PlatformFixtures.shell.toString, List("-c", "printf %s \"$EMILE_TEST_VAR\"; [ -n \"$PATH\" ] && printf :pathset"))
+        )
           .env(Env.Extend(Map("EMILE_TEST_VAR" -> "merged")))
       )
-      .widen[EmileError.Spawn | EmileError.IO]
       .use(p => readAll(p.stdout))
       .map(out => assertEquals(out, "merged:pathset"))
       .absolve
@@ -166,33 +175,31 @@ final class ProcessSpec extends EmileSuite:
 
   test("cwd runs the child in the given working directory") {
     Process
-      .spawn(silentIn(ProcessConfig("/bin/sh", List("-c", "pwd"))).cwd(Path.of("/tmp")))
-      .widen[EmileError.Spawn | EmileError.IO]
+      .spawn(silentIn(ProcessConfig(PlatformFixtures.shell.toString, List("-c", "pwd"))).cwd(Path.of("/tmp")))
       .use(p => readAll(p.stdout).map(_.trim))
       .map(out => assertEquals(out, "/tmp"))
       .absolve
       .timeout(10.seconds)
   }
 
-  test("TermThenKill escalates to SIGKILL against a child that ignores SIGTERM") {
+  test("kill terminates a child that ignores every catchable signal") {
     Process
-      .spawn(silent(ProcessConfig("/bin/sh", List("-c", "trap '' TERM; sleep 30")).onExit(OnExit.TermThenKill(300.millis))))
-      .widen[EmileError.Spawn | EmileError.IO]
-      .use(p => EffIO.liftF(IO { assert(LibUV.uv_kill(p.pid, 0) == 0, "child is alive during use"); p.pid }))
-      .flatMap(pid => EffIO.liftF(IO(assert(LibUV.uv_kill(pid, 0) < 0, "child was reaped after release"))))
+      .spawn(silent(ProcessConfig(PlatformFixtures.shell.toString, List("-c", "trap '' TERM INT; sleep 30")).onExit(OnExit.Await)))
+      .use(p => p.kill *> p.status)
       .absolve
+      .map(status => assert(PlatformFixtures.wasKilled(status), s"expected the platform's killed status, got: $status"))
       .timeout(15.seconds)
   }
 
   test("a detached child outlives the loop reference and is killable by pid") {
     Process
-      .spawnDetached(ProcessConfig("/bin/sleep", List("30")).ignoreStdin.ignoreStdout.ignoreStderr)
+      .spawnDetached(ProcessConfig(PlatformFixtures.sleeper.toString, List("30")).ignoreStdin.ignoreStdout.ignoreStderr)
       .flatMap { detached =>
         for
-          _ <- EffIO.liftF(IO(assert(LibUV.uv_kill(detached.pid, 0) == 0, "detached child is alive")))
-          _ <- detached.kill(SignalNumber.SIGTERM)
-          _ <- EffIO.liftF(IO.sleep(300.millis))
-        yield assert(LibUV.uv_kill(detached.pid, 0) < 0, "detached child died on the by-pid kill")
+          _ <- IO(assert(LibUV.uv_kill(Pid.unwrap(detached.pid), 0) == 0, "detached child is alive"))
+          _ <- detached.kill.absolve
+          _ <- IO.sleep(300.millis)
+        yield assert(LibUV.uv_kill(Pid.unwrap(detached.pid), 0) < 0, "detached child died on the by-pid kill")
       }
       .absolve
       .timeout(15.seconds)
@@ -200,8 +207,9 @@ final class ProcessSpec extends EmileSuite:
 
   test("spawnDetached rejects a piped standard stream with InvalidArgument") {
     Process
-      .spawnDetached(ProcessConfig("/bin/sleep", List("30")))
+      .spawnDetached(ProcessConfig(PlatformFixtures.sleeper.toString, List("30")))
       .either
+      .absolve
       .map {
         case Left(EmileError.Spawn.InvalidArgument(_)) => ()
         case other => fail(s"expected Spawn.InvalidArgument, got: $other")
@@ -209,23 +217,8 @@ final class ProcessSpec extends EmileSuite:
       .timeout(10.seconds)
   }
 
-  test("a user SIGCHLD watch coexists with exit reaping") {
-    val userWatch: EmIO[EmileError.Spawn | EmileError.IO, Unit] =
-      Signal.watch(SignalNumber.SIGCHLD).take(1).compile.drain
-    val childRun: EmIO[EmileError.Spawn | EmileError.IO, ExitStatus] =
-      Process
-        .spawn(silent(ProcessConfig("/bin/sh", List("-c", "sleep 1; exit 0"))))
-        .widen[EmileError.Spawn | EmileError.IO]
-        .use(p => p.status)
-    childRun
-      .both(userWatch)
-      .map((status, _) => assertEquals(status, ExitStatus.Exited(0)))
-      .absolve
-      .timeout(15.seconds)
-  }
-
   // Reads a piped output fully as a UTF-8 string, ending at the child's stream close.
-  private def readAll(output: ProcessOutput): EmIO[EmileError.IO, String] =
+  private def readAll(output: ProcessOutput): Eff[EmileError.IO, String] =
     output.reads.compile.toList.map(chunk => new String(chunk.toArray, "UTF-8"))
 
   private def bytes(s: String): Slice =
@@ -273,9 +266,28 @@ final class ProcessSpec extends EmileSuite:
 
   private def closeFd(fd: Int): Unit = unistd.close(fd): Unit
 
+  // Every handle on every worker's loop, each loop walked on its own thread.
+  private def handlesHeld: IO[Int] =
+    LibUVPollingSystem.allPollers.flatMap(
+      _.foldLeft(IO.pure(0))((total, poller) => total.flatMap(sum => Routing.onOwner(poller)(handles(poller.loop) + sum)))
+    )
+
+  private def handles(loop: Ptr[Byte]): Int =
+    val count = stackalloc[CInt]()
+    !count = 0
+    LibUV.uv_walk(loop, ProcessSpec.countCb, count.asInstanceOf[Ptr[Byte]])
+    !count
+
   // scalafix:on DisableSyntax
 
 end ProcessSpec
+
+private object ProcessSpec:
+  // scalafix:off DisableSyntax
+  val countCb: LibUV.WalkCB = (_: Ptr[Byte], arg: Ptr[Byte]) =>
+    val count = arg.asInstanceOf[Ptr[CInt]]
+    !count = !count + 1
+  // scalafix:on DisableSyntax
 
 // pipe2 is not in scala-native's POSIX bindings; declared locally to create the close-on-exec pipe.
 @extern

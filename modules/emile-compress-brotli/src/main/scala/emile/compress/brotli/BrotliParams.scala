@@ -33,7 +33,7 @@ object Mode:
   * and the [[Mode]]. Build through [[BrotliParams$ BrotliParams]] - [[BrotliParams.default]] is a
   * streaming preset and [[BrotliParams.maximum]] is the library's maximum-effort default.
   */
-final case class BrotliParams private (quality: Int, lgWin: Int, mode: Mode)
+final case class BrotliParams private (quality: Int, lgWin: Int, mode: Mode) derives CanEqual
 
 /** Factories and presets for [[BrotliParams]]. */
 object BrotliParams:
@@ -58,7 +58,6 @@ object BrotliParams:
     require(lgWin >= 10 && lgWin <= 24, s"lgWin must be in 10..24, was $lgWin")
     new BrotliParams(quality, lgWin, mode)
 
-  given CanEqual[BrotliParams, BrotliParams] = CanEqual.derived
 end BrotliParams
 
 /** Decompression parameters for [[Decoder$ Decoder]]: the [[Budget]] every decompression must
@@ -66,7 +65,7 @@ end BrotliParams
   * off by default, since a large window is itself a memory-amplification vector. Build through
   * [[BrotliDecodeParams$ BrotliDecodeParams]].
   */
-final case class BrotliDecodeParams private (budget: Budget, largeWindow: Boolean)
+final case class BrotliDecodeParams private (budget: Budget, largeWindow: Boolean) derives CanEqual
 
 /** Factories for [[BrotliDecodeParams]]. */
 object BrotliDecodeParams:
@@ -76,5 +75,3 @@ object BrotliDecodeParams:
 
   /** Enforce `budget`, accepting large-window streams when `largeWindow` is set. */
   def apply(budget: Budget, largeWindow: Boolean): BrotliDecodeParams = new BrotliDecodeParams(budget, largeWindow)
-
-  given CanEqual[BrotliDecodeParams, BrotliDecodeParams] = CanEqual.derived

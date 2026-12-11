@@ -17,7 +17,7 @@ package emile.unsafe
 
 import scala.concurrent.duration.*
 
-import boilerplate.effect.EffIO
+import boilerplate.effect.*
 import cats.effect.IO
 import cats.syntax.all.*
 
@@ -30,11 +30,14 @@ final class OffloadResponsivenessSpec extends StressSuite:
   private val cores = java.lang.Runtime.getRuntime.availableProcessors()
 
   // A busy-spin the optimiser cannot elide - the un-observable result keeps the loop from folding away.
+  // The mutable counter and the loop ARE the load this suite measures against.
+  // scalafix:off DisableSyntax
   private def spin(ms: Long): Unit =
     val end = System.nanoTime() + ms * 1_000_000L
     var x = 0L
     while System.nanoTime() < end do x += 1
     if x == -1L then println("")
+  // scalafix:on DisableSyntax
 
   // The maximum delay beyond a 5 ms tick, over `n` ticks, in milliseconds.
   private def tickDrift(n: Int): IO[Long] =
@@ -52,7 +55,7 @@ final class OffloadResponsivenessSpec extends StressSuite:
   test("offloaded CPU bursts keep the timer tick responsive - the same order of magnitude as inline") {
     for
       inlineDrift <- (tickDrift(30), heavyBurst(identity)).parMapN((drift, _) => drift)
-      offloadDrift <- (tickDrift(30), heavyBurst(io => EffIO.liftF(io).offload.absolve)).parMapN((drift, _) => drift)
+      offloadDrift <- (tickDrift(30), heavyBurst(io => io.offload.absolve)).parMapN((drift, _) => drift)
     yield
       // Offloading must keep the tick within an order of magnitude of the inline baseline; the generous
       // bound tolerates CI variance while still catching a catastrophic scheduling regression.

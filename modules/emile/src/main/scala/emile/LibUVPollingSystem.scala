@@ -21,6 +21,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import scala.collection.concurrent.TrieMap
 import scala.concurrent.ExecutionContext
 
+import boilerplate.nullable.*
 import cats.effect.IO
 import cats.effect.unsafe.PollResult
 import cats.effect.unsafe.PollingContext
@@ -64,11 +65,19 @@ final class LibUVPollingSystem private (config: LoopConfig, offloadParallelism: 
   // listener on every worker loop. Only the presence of each poller matters, so the Unit values are inert.
   private val pollers: TrieMap[LibUVPoller, Unit] = new TrieMap[LibUVPoller, Unit]()
 
+  // The pool's own account of which thread drives which poller. The pool builds its pollers before
+  // it hands itself over here, and no fibre runs before that, so until then no thread is told it
+  // drives a loop.
+  @volatile private var context: PollingContext[LibUVPoller] | Null = null // scalafix:ok DisableSyntax
+
+  private val drives: LibUVPoller => Boolean = p => context.fold(false)(_.ownPoller(p))
+
   def makeApi(ctx: PollingContext[LibUVPoller]): LibUVPollingSystem.Access =
+    context = ctx
     new LibUVPollingSystem.Access(ctx, signals, offloadLane, pollers)
 
   def makePoller(): LibUVPoller =
-    val p = new LibUVPoller(config)
+    val p = new LibUVPoller(config, drives)
     signals.electSupervisor(p)
     pollers.put(p, ()): Unit
     p
@@ -77,10 +86,12 @@ final class LibUVPollingSystem private (config: LoopConfig, offloadParallelism: 
     pollers.remove(p): Unit
     p.close()
 
+  // The wait and the pass are the two halves of the pool's contract: `poll` runs no callback, and
+  // the pool calls `processReadyEvents` after every poll that reports events, once it has counted
+  // the worker as awake.
   def poll(p: LibUVPoller, nanos: Long): PollResult = p.poll(nanos)
 
-  // One uv_run iteration drains every ready event, so there is no separate ready-event step.
-  def processReadyEvents(p: LibUVPoller): Boolean = false
+  def processReadyEvents(p: LibUVPoller): Boolean = p.dispatch()
 
   def needsPoll(p: LibUVPoller): Boolean = p.needsPoll
 
@@ -127,48 +138,35 @@ object LibUVPollingSystem:
     private[emile] def withCurrentPoller[A](f: LibUVPoller => IO[A]): IO[A] =
       IO.async_[LibUVPoller](cb => ctx.accessPoller(p => cb(Right(p)))).flatMap(f)
 
-    private[emile] def isOwnPoller(p: LibUVPoller): Boolean = ctx.ownPoller(p)
-
     private[emile] def allPollers: List[LibUVPoller] = pollers.keysIterator.toList
 
-  /** The libuv poller of the calling work-stealing worker - the entry point through which a
-    * libuv-backed operation reaches its loop. Fails with
-    * `EmileError.Runtime.MissingLibUVPollingSystem` when the runtime carries no libuv polling
-    * system.
-    */
+  // The four readings below are how the rest of emile reaches the runtime it is running on. Each raises
+  // MissingLibUVPollingSystem as a defect where the runtime carries no libuv polling system: that is a
+  // wiring mistake at the application's entry point, not an operational failure a call site can recover
+  // from, which is why it is not on any typed channel.
+
+  // The calling work-stealing worker's own poller - the loop a libuv-backed operation belongs to.
   private[emile] def currentPoller: IO[LibUVPoller] =
     IO.pollers.flatMap: pollers =>
       pollers.collectFirst { case access: Access => access } match
         case Some(access) => access.withCurrentPoller(IO.pure)
         case None => IO.raiseError(EmileError.Runtime.MissingLibUVPollingSystem)
 
-  /** Every live per-worker poller of the calling runtime - the entry point through which
-    * `TCP.bindPerWorker` reaches all worker loops to place one listener on each. Fails with
-    * `EmileError.Runtime.MissingLibUVPollingSystem` when the runtime carries no libuv polling
-    * system.
-    */
+  // Every live per-worker poller, which `TCP.bindPerWorker` walks to place one listener on each loop.
   private[emile] def allPollers: IO[List[LibUVPoller]] =
     IO.pollers.flatMap: pollers =>
       pollers.collectFirst { case access: Access => access } match
         case Some(access) => IO.pure(access.allPollers)
         case None => IO.raiseError(EmileError.Runtime.MissingLibUVPollingSystem)
 
-  /** The calling runtime's [[emile.unsafe.SignalSupervisor SignalSupervisor]] - the entry point
-    * through which `Signal.watch` reaches the per-runtime supervisor. Fails with
-    * `EmileError.Runtime.MissingLibUVPollingSystem` when the runtime carries no libuv polling
-    * system.
-    */
+  // The runtime's own signal supervisor, which `Signal.watch` subscribes through.
   private[emile] def currentSupervisor: IO[SignalSupervisor] =
     IO.pollers.flatMap: pollers =>
       pollers.collectFirst { case access: Access => access } match
         case Some(access) => IO.pure(access.signals)
         case None => IO.raiseError(EmileError.Runtime.MissingLibUVPollingSystem)
 
-  /** The calling runtime's offload lane - the bounded compute pool through which the `offload`
-    * combinator shifts CPU-heavy work off the loop workers. Fails with
-    * `EmileError.Runtime.MissingLibUVPollingSystem` when the runtime carries no libuv polling
-    * system.
-    */
+  // The runtime's offload lane - the bounded compute pool `offload` shifts CPU-heavy work onto.
   private[emile] def currentOffload: IO[ExecutionContext] =
     IO.pollers.flatMap: pollers =>
       pollers.collectFirst { case access: Access => access } match

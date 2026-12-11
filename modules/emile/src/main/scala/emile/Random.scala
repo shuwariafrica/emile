@@ -20,7 +20,7 @@ import scala.scalanative.unsafe.*
 import scala.scalanative.unsigned.*
 
 import boilerplate.Slice
-import boilerplate.effect.EffIO
+import boilerplate.effect.Eff
 import cats.effect.IO
 
 import emile.unsafe.CallbackBridge
@@ -44,10 +44,10 @@ object Random:
   /** Fills `slice` with random bytes; an empty slice is a no-op. The region is borrowed until the
     * effect completes.
     */
-  def fill(slice: Slice): EmIO[EmileError.IO, Unit] =
-    if slice.isEmpty then EffIO.succeed(())
+  def fill(slice: Slice): Eff[EmileError.IO, Unit] =
+    if slice.isEmpty then Eff.succeed(())
     else
-      EffIO.attempt(
+      Eff.attempt(
         LibUVPollingSystem.currentPoller.flatMap(poller => randomFill(poller, slice.unsafePtr, slice.length, slice)),
         EmileError.IO.Unexpected(_)
       )
@@ -55,12 +55,12 @@ object Random:
   /** A fresh array of `n` random bytes; `n` must be non-negative (a negative count is
     * [[EmileError.IO.InvalidArgument]]), and `0` yields an empty array.
     */
-  def bytes(n: Int): EmIO[EmileError.IO, Array[Byte]] =
-    if n < 0 then EffIO.fail(EmileError.IO.InvalidArgument(s"random byte count must be non-negative, was $n"))
-    else if n == 0 then EffIO.succeed(new Array[Byte](0))
+  def bytes(n: Int): Eff[EmileError.IO, Array[Byte]] =
+    if n < 0 then Eff.fail(EmileError.IO.InvalidArgument(s"random byte count must be non-negative, was $n"))
+    else if n == 0 then Eff.succeed(new Array[Byte](0))
     else
       val array = new Array[Byte](n)
-      EffIO.attempt(
+      Eff.attempt(
         LibUVPollingSystem.currentPoller.flatMap(poller => randomFill(poller, array.atUnsafe(0), n, array)).as(array),
         EmileError.IO.Unexpected(_)
       )
@@ -77,7 +77,7 @@ object Random:
         val rc = LibUV.uv_random(poller.loop, req, buf, len.toCSize, 0.toUInt, randomCb)
         if rc < 0 then
           stdlib.free(req)
-          cb(Left(IOMapping.fromCode(rc)))
+          cb(Left(IOMapping.fromCode(ErrorCode(rc))))
           None
         else
           CallbackBridge.storeReq(poller, req, new RandomState(poller, cb, keepAlive))
@@ -96,7 +96,7 @@ object Random:
     val state = CallbackBridge.loadReq[RandomState](req)
     CallbackBridge.releaseReq(state.poller, req)
     stdlib.free(req)
-    if status < 0 then state.cb(Left(IOMapping.fromCode(status))) else state.cb(Right(()))
+    if status < 0 then state.cb(Left(IOMapping.fromCode(ErrorCode(status)))) else state.cb(Right(()))
 
   private def allocRandomRequest(): Ptr[Byte] =
     val req = stdlib.calloc(1.toCSize, LibUV.uv_req_size(LibUV.UV_RANDOM))

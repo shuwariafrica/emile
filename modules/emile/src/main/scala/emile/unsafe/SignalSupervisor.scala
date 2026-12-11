@@ -18,9 +18,6 @@ package emile.unsafe
 import java.util.concurrent.atomic.AtomicReference
 import scala.collection.mutable
 import scala.scalanative.libc.stdlib
-import scala.scalanative.posix.signal.sigaction
-import scala.scalanative.runtime.Intrinsics
-import scala.scalanative.runtime.fromRawPtr
 import scala.scalanative.unsafe.Ptr
 import scala.scalanative.unsigned.*
 
@@ -34,14 +31,13 @@ import emile.EmileError
 import emile.ErrorCode
 import emile.SignalNumber
 
-/** A per-runtime signal supervisor: within one runtime, the first [[LibUVPoller]] built owns every
-  * `uv_signal_t` and each delivery is broadcast to every subscriber's own queue. One instance lives
-  * in each [[LibUVPollingSystem]], reached the way `currentPoller` reaches per-runtime state, so
-  * sequential runtimes each get a fresh supervisor and concurrent runtimes each watch independently -
-  * libuv delivers a process signal to every loop watching it. The signal-state map is confined to
-  * the supervisor loop thread through [[Routing.onOwner]]; the lone `AtomicReference` only
-  * publishes the elected supervisor to the workers that read it.
-  */
+// A per-runtime signal supervisor: within one runtime, the first `LibUVPoller` built owns every
+// `uv_signal_t` and each delivery is broadcast to every subscriber's own queue. One instance lives in each
+// `LibUVPollingSystem`, reached the way `currentPoller` reaches per-runtime state, so sequential runtimes
+// each get a fresh supervisor and concurrent runtimes each watch independently - libuv delivers a process
+// signal to every loop watching it. The signal-state map is confined to the supervisor loop thread through
+// `Routing.onOwner`; the lone `AtomicReference` only publishes the elected supervisor to the workers that
+// read it.
 final private[emile] class SignalSupervisor:
   import SignalSupervisor.*
 
@@ -51,16 +47,14 @@ final private[emile] class SignalSupervisor:
   // Supervisor-thread-confined: reached only inside Routing.onOwner(supervisorPoller).
   private val state: mutable.Map[SignalNumber, SignalState] = mutable.Map.empty
 
-  /** Record this runtime's supervisor poller. Called once per poller by
-    * `LibUVPollingSystem.makePoller`, which the pool constructor runs sequentially: the runtime's
-    * first poller wins and the `compareAndSet` publishes it to its other workers.
-    */
+  // Record this runtime's supervisor poller. Called once per poller by `LibUVPollingSystem.makePoller`, which
+  // the pool constructor runs sequentially: the runtime's first poller wins and the `compareAndSet` publishes
+  // it to its other workers.
   def electSupervisor(p: LibUVPoller): Unit =
     supervisor.compareAndSet(null, p): Unit // scalafix:ok DisableSyntax.null
 
-  /** Subscribe to `signum`. The internal currency is `IO`; `Signal.watch` lifts the result into the
-    * public typed-error channel.
-    */
+  // Subscribe to `signum`. The internal currency is `IO`; `Signal.watch` lifts the result into the public
+  // typed-error channel.
   def subscribe(signum: SignalNumber): Stream[IO, Unit] =
     Stream.resource(register(signum)).flatMap(q => Stream.repeatEval(q.take))
 
@@ -88,8 +82,8 @@ final private[emile] class SignalSupervisor:
       }
     }
 
-  // signal-supervisor FFI: handle / disposition allocation and reinterpretation, the null sigaction
-  // argument, the install-flag var, and throws on a missing runtime or a signal-init failure.
+  // signal-supervisor FFI: handle and disposition allocation, the install-flag var, and throws on a
+  // missing runtime or a signal-init failure.
   // scalafix:off DisableSyntax
 
   // Allocates a signum's reusable handle and disposition buffer and stores the state in the handle's
@@ -102,7 +96,7 @@ final private[emile] class SignalSupervisor:
     if initRc != 0 then
       stdlib.free(handle)
       throw EmileError.Runtime.System(ErrorCode(initRc))
-    val saved = stdlib.calloc(1.toCSize, DispositionBytes.toCSize)
+    val saved = stdlib.calloc(1.toCSize, SignalDisposition.slotBytes.toCSize)
     if saved == null then
       LibUV.uv_close(handle, freeSignalHandleCb)
       throw new OutOfMemoryError("emile: sigaction allocation failed")
@@ -110,11 +104,8 @@ final private[emile] class SignalSupervisor:
     CallbackBridge.store(supervisorPoller, handle, st)
     st
 
-  // uv_signal_stop restores only SIG_DFL, not the prior disposition, so it is captured here and
-  // restored on stop. A capture failure cannot outlive a successful start (both reject the same
-  // invalid signum), so its result is discarded and uv_signal_start is the validator.
   private def startSignal(signum: SignalNumber, st: SignalState): Unit =
-    sigaction(SignalNumber.unwrap(signum), noAction, st.saved.asInstanceOf[Ptr[sigaction]]): Unit
+    SignalDisposition.capture(SignalNumber.unwrap(signum), st.saved)
     checked(LibUV.uv_signal_start(st.handle, signalCb, SignalNumber.unwrap(signum)))
     st.installed = true
 
@@ -123,17 +114,16 @@ final private[emile] class SignalSupervisor:
   // the restore is still closer to correct than libuv's stop-to-SIG_DFL.
   private def stopSignal(signum: SignalNumber, st: SignalState): Unit =
     LibUV.uv_signal_stop(st.handle): Unit
-    sigaction(SignalNumber.unwrap(signum), st.saved.asInstanceOf[Ptr[sigaction]], noAction): Unit
+    SignalDisposition.restore(SignalNumber.unwrap(signum), st.saved)
     st.installed = false
 
   // scalafix:on DisableSyntax
 
 end SignalSupervisor
 
-/** The state and static C callback shared by every [[SignalSupervisor]]. [[SignalState]] lives
-  * here, not in the class, so the `uv_signal_cb` can recover it from the handle's data slot while
-  * capturing no instance - a `CFuncPtr` must.
-  */
+// The state and static C callback shared by every `SignalSupervisor`. `SignalState` lives here, not in the
+// class, so the `uv_signal_cb` can recover it from the handle's data slot while capturing no instance - a
+// `CFuncPtr` must.
 @scala.annotation.internal.sharable
 private[emile] object SignalSupervisor:
 
@@ -146,15 +136,6 @@ private[emile] object SignalSupervisor:
     var installed: Boolean = false // scalafix:ok DisableSyntax.var
 
   // scalafix:off DisableSyntax
-
-  // A null Ptr[sigaction] for the unused act/oact argument of a one-directional sigaction call.
-  private val noAction: Ptr[sigaction] = fromRawPtr(Intrinsics.castLongToRawPtr(0L))
-
-  // scala-native models POSIX sigset_t as a single pointer, so its sigaction struct is far smaller
-  // than the real Linux one (a 1024-bit sigset_t mask alone is 128 bytes); sizing the saved buffer by
-  // it would let a sigaction() call write out of bounds. Hold the disposition in a buffer sized to
-  // exceed the real struct on every supported platform, opaque - captured and restored whole.
-  private inline val DispositionBytes = 256
 
   private def checked(rc: Int): Unit =
     if rc != 0 then throw EmileError.Runtime.System(ErrorCode(rc))

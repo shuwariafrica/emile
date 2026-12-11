@@ -3,13 +3,14 @@
 Scala Native async I/O, built on libuv, integrated with cats-effect.
 
 ```scala
+import boilerplate.effect.Eff
 import com.comcast.ip4s.*
 import emile.*
 
 object EchoServer extends EmileIOApp.Simple:
-  def runEff: EmIO[EmileError, Unit] =
+  def runEff: Eff[EmileError, Unit] =
     val addr = SocketAddress(ipv4"0.0.0.0", port"8080")
-    TCP.bind(addr, TCPOptions.server).widen[EmileError].use: server =>
+    TCP.bind(addr, TCPOptions.server).use: server =>
       server.accepted
         .parEvalMapUnordered(4096): connection =>
           connection.use(socket => socket.reads.through(socket.writes).compile.drain)
@@ -22,7 +23,8 @@ fd-poll, and terminal operation runs on the loop thread that owns its handle - t
 with no `Future`/`Promise` indirection and no separate executor.
 
 It is **Native-first**: the public API is shaped for the Scala Native representation; the typed-error channel is
-`boilerplate.effect.EffIO[+E <: Throwable, +A]`.
+`boilerplate.effect.Eff[+E <: Throwable, +A]`, and each supported target publishes its own compiled artefact, so a
+capability the platform does not have is absent from the API rather than present and failing.
 
 ## Modules
 
@@ -52,19 +54,25 @@ the codecs it uses. See [Compression](#compression---the-emile-compress-family) 
 ### Bootstrap
 
 ```scala
+import boilerplate.effect.Eff
 import emile.*
 
-// Application entry point - libuv polling system installed automatically.
+// Application entry point - libuv polling system installed automatically. The body's channel is
+// `Throwable`, so an override names whatever channel it actually carries.
 object MyApp extends EmileIOApp.Simple:
-  def runEff: EmIO[EmileError, Unit] = ???
+  def runEff: Eff[EmileError, Unit] = ???
 
 // Or, for an app that consumes process arguments and returns an ExitCode:
 object MyArgsApp extends EmileIOApp:
-  def runEff(args: List[String]): EmIO[EmileError, ExitCode] = ???
+  def runEff(args: List[String]): Eff[EmileError, ExitCode] = ???
 
 // Standalone, for non-IOApp code: runs the effect on a fresh libuv runtime (shut down afterwards) and
-// returns the typed result - Left(EmileError) on failure, Right on success.
-val result: Either[EmileError, Unit] = Emile.runEff(myEff)
+// returns the typed result at whatever channel it carries - a union of emile's errors and an
+// application's own reifies arm by arm.
+val result: Either[EmileError | MyError, Unit] = Emile.runEff(myEff)
+
+// An effect that cannot fail leaves no Either to unwrap.
+val ready: Config = Emile.runEff(loadConfig)
 
 // For an embedder owning the process lifecycle, `Emile.runtime` yields the runtime as a
 // `Resource[IO, IORuntime]` (shut down on release).
@@ -125,16 +133,28 @@ import boilerplate.Slice
 // One codec-owned buffer, reused across writes; a pipelined pair is simply two arrays.
 val scratch = new Array[Byte](4096)
 
-def sendFramed(socket: TCPSocket, first: Array[Byte], second: Array[Byte]): EmIO[EmileError.IO, Unit] =
+def sendFramed(socket: TCPSocket, first: Array[Byte], second: Array[Byte]): Eff[EmileError.IO, Unit] =
   for
-    _ <- EffIO.suspend(System.arraycopy(first, 0, scratch, 0, first.length))
+    _ <- Eff.suspend(System.arraycopy(first, 0, scratch, 0, first.length))
     _ <- socket.write(Slice.of(scratch, 0, first.length))                     // borrows scratch until it completes
-    _ <- EffIO.suspend(System.arraycopy(second, 0, scratch, 0, second.length)) // safe: the prior write has completed
+    _ <- Eff.suspend(System.arraycopy(second, 0, scratch, 0, second.length)) // safe: the prior write has completed
     _ <- socket.write(Slice.of(scratch, 0, second.length))
   yield ()
 ```
 
 `Slice.of` bounds-checks each frame, and the non-moving GC keeps `scratch` valid under the borrow.
+
+Per-socket tuning is a `TCPOptions` value passed to `bind` or `connect` and applied again to every socket the listener
+accepts, so a server's connections need no per-connection setup. Three presets: `TCPOptions.default` (Nagle on, no
+keep-alive, IPv6 dual-stack, backlog 1024), `TCPOptions.lowLatency` (the default plus `TCP_NODELAY`), and
+`TCPOptions.server` (`TCP_NODELAY`, `SO_REUSEPORT`, and a 60-second keep-alive). Either can also be changed on a live
+socket and read back from it - `setNoDelay(enabled)` / `noDelay`, and `setKeepAlive(Some(TCPKeepAlive.simple(60
+.seconds)))` / `keepAlive` (`None` disables it) - the readers going to `getsockopt` rather than repeating what was
+last set. Keep-alive windows are applied at whole-second granularity, so an idle or interval below one second, or a
+probe count below one, is rejected with `EmileError.IO.InvalidArgument` rather than truncated to zero.
+
+`server.acceptOne` is the single connection the `accepted` stream repeats - reach for it directly where a server
+handles exactly one peer, such as a test fixture or a one-shot control channel.
 
 `socket.onLoop` runs a synchronous step on the socket's owning loop thread - where thread-unsafe C state, such as a
 stateful native protocol codec, must live, since that is the one thread driving the socket's I/O. Keep it short and
@@ -163,29 +183,56 @@ surface documented under [TCP](#tcp) (`reads`, `writes`, `read`, `sendFile`, the
 | `Path(value)`    | a filesystem socket file - libuv removes it on close                                     |
 | `Abstract(name)` | a Linux abstract-namespace name - no filesystem entry, no residue                        |
 | `Autobind`       | bind only: the kernel assigns an abstract name, reported back as `Abstract` once bound   |
+| `Unnamed`        | an endpoint with no name: an unbound client's own end, its peer's view of it, and both ends of `Socket.pair` |
 
 A name longer than the platform `sun_path` limit (about 108 bytes) is rejected, not silently bound to a truncated,
-different socket.
+different socket, and `Unnamed` names no endpoint, so binding or connecting to it is refused. `IPCAddress` is also a
+configuration value: a `ValueCodec[IPCAddress]` reads `unix:<path>`, `abstract:<name>`, `autobind`, `unnamed`, or a
+bare string (a path), and renders the prefixed form back. The grammar is the same on
+every platform, so a `--socket` flag parses everywhere and a form the target does not have fails loudly rather than
+being reinterpreted as something else.
 
-Two operations are IPC-only:
+Three operations are IPC-only:
 
 ```scala
-socket.peerCredentials          // EmIO[EmileError.IO, PeerCredentials] - the peer's (processId, userId, groupId)
-server.chmod(IPCMode.ReadWrite) // EmIO[EmileError.IO, Unit] - set the socket file's access mode
+socket.peerIdentity                    // Eff[EmileError.IO, PeerIdentity] - who the peer runs as
+server.chmod(Permissions.ownerOnly)    // Eff[EmileError.IO, Unit] - set the socket file's mode bits
+server.reclaimed                       // Boolean - whether this bind reclaimed a stale socket file
 ```
 
-`peerCredentials` reads the connected peer through `SO_PEERCRED`, for a server to authorise a local client. `chmod`
-applies to a `Path` server only; connecting needs write access, so `Writable` or `ReadWrite` opens a server to other
-local users.
+`peerIdentity` is what a server authorises a local client against: on Linux `PeerIdentity(pid, euid, egid, groups)`
+read from `SO_PEERCRED` and `SO_PEERGROUPS`, with `isCurrentUser` as the comparison most policies start from. The
+identifiers are the peer's EFFECTIVE ones and the whole record is a snapshot taken when the connection was established,
+so a peer that has since changed identity is not reflected. `groups` carries the peer's supplementary groups, which
+group-based admission needs; the number is not capped by a fixed buffer.
 
-To harden a socket from the outset, set the mode at bind - `IPC.bind(path, IPCOptions(mode = Some(IPCMode.Readable),
-listenBacklog = 128))` applies it before the server listens, so the socket is never briefly reachable at a wider mode;
-`server.chmod` re-sets it on an already-bound server. A mode on an abstract or autobind address (which has no socket
-file) is rejected.
+`chmod` applies to a `Path` server only; connecting needs write access, so read-only bits serve nobody. The private
+socket is `Permissions.ownerOnly` - `Permissions(RWX.rw, RWX.none, RWX.none)`, `0600` - and the one a daemon shares
+with a group is `Permissions.groupShared`, `Permissions(RWX.rw, RWX.rw, RWX.none)`. To harden a socket from the
+outset, set the bits at bind: `IPC.bind(path, IPCOptions.default.copy(permissions = Some(Permissions.ownerOnly)))`
+applies them between the bind and the listen, so the socket is never reachable at the umask's mode; `server.chmod`
+re-sets them on an already-bound server, acting on the bound path. Permissions on an abstract or autobind address,
+which has no socket file, are rejected.
 
-`IPC.pair` yields a connected pair of local stream sockets (`socketpair`) - a full-duplex in-process channel with no
+A process that dies without unlinking its socket file leaves an address that binds no longer. `IPCOptions.stale`
+decides what a bind does about it:
+
+```scala
+IPC.bind(IPCAddress.Path("/run/my-service.sock"), IPCOptions.default.copy(stale = StalePolicy.Reclaim))
+```
+
+`StalePolicy.Fail` is the default and is what the address deserves until proven otherwise - `EmileError.Bind
+.AddressInUse`. `StalePolicy.Reclaim` unlinks and rebinds, but only where it has proved nothing is accepting there: the
+path must be a socket (a regular file or a directory is never touched), and a non-blocking connect to it must be
+refused. A live listener - including one whose backlog is merely full - is never reclaimed. Two races remain, both
+inherent to the mechanism: two processes reclaiming the same path at once, and a foreign server caught between its own
+`bind` and `listen`. Whether a bind actually reclaimed anything is reported by `server.reclaimed` - the event an
+operator's log wants, and `false` for a clean bind.
+
+`Socket.pair` yields a connected pair of local stream sockets - a full-duplex in-process channel with no name and no
 filesystem entry, for handing one end to a subprocess or splitting work across fibres. Both ends are on the acquiring
-worker's loop and both close on release.
+worker's loop and both close on release. Their `SocketKind` is `PairKind`, whatever the platform's local pair really is:
+a Unix-domain stream pair here, so both ends carry `peerIdentity`.
 
 ### Serving connections
 
@@ -212,10 +259,11 @@ that stops on the first failure, compose `accepted` directly, as in the [opening
 `Socket.proxy(a, b)` splices two connected sockets into a bidirectional pipe for reverse-proxy and sidecar work. Each
 direction is copied, and a half-close on one side is propagated to the other, so a client shutdown reaches the
 upstream; the pipe completes once both directions close. The two sockets may be of different kinds - a TCP front
-spliced to an `IPC` backend.
+spliced to an `IPC` backend - since it takes `AnySocket`, the kind-neutral spelling (`AnyServer` is the listener's)
+that any kind-agnostic helper of your own takes too.
 
 ```scala
-Socket.proxy(frontConnection, backendConnection): EmIO[EmileError.IO, Unit]
+Socket.proxy(frontConnection, backendConnection): Eff[EmileError.IO, Unit]
 ```
 
 ### Per-worker listeners
@@ -246,8 +294,7 @@ with no cross-loop hop.
 `SO_REUSEPORT` is structural to this surface: it is applied to every listener regardless of
 `TCPOptions.reusePort`, which is not consulted here (on `TCP.bind` that flag keeps its single-bind,
 cross-process meaning). Acquisition is all-or-nothing - every listener binds and listens during acquire, and
-any failure releases those already bound and surfaces a typed `EmileError.Bind`, including the `UV_ENOTSUP` a
-platform without `SO_REUSEPORT` returns. The kernel's distribution is even only asymptotically - skewed at low
+any failure releases those already bound and surfaces a typed `EmileError.Bind`. The kernel's distribution is even only asymptotically - skewed at low
 connection counts - which the global `serve` limit, not any assumption of balanced per-listener load, absorbs.
 Releasing the pool closes every listener; connections already queued in a listener's kernel accept queue but
 not yet accepted are reset, not redistributed, so stop directing traffic to the port before release where that
@@ -259,7 +306,7 @@ emile offers two UDP surfaces. Pick the baseline for portable datagram work; pic
 QUIC-class transport needs per-packet ECN, GSO/GRO, and PMTUD control that libuv's `uv_udp` does not
 expose.
 
-`UDP.bind(address)` (or `bind(address, options)`) yields an `EmResource[EmileError.Bind, UDPSocket]`.
+`UDP.bind(address)` (or `bind(address, options)`) yields an `EffResource[EmileError.Bind, UDPSocket]`.
 `UDPOptions(reusePort, ipv6Only, batchedReceive)` has `default` and `highThroughput` presets. Receive
 via the `receive` stream of `Datagram(peer, payload)` (consumer lag pauses libuv and the kernel drops -
 UDP has no flow control) or the zero-copy `consume` (borrowed `Slice` per datagram on the loop thread;
@@ -295,11 +342,11 @@ arms a `uv_timer_t` to bound each loop iteration's wait, so sleeps fire on time.
 ### Signal
 
 ```scala
-import boilerplate.effect.EffIO
+import boilerplate.effect.Eff
 import cats.effect.IO
 import emile.SignalNumber.*
 
-Signal.watch(SIGUSR1).evalMap(_ => EffIO.liftF(IO.println("got SIGUSR1"))).compile.drain
+Signal.watch(SIGUSR1).evalMap(_ => IO.println("got SIGUSR1")).compile.drain
 Signal.termination.head.compile.drain // SIGINT|SIGTERM, once
 ```
 
@@ -307,22 +354,35 @@ Within each runtime, one supervisor worker owns one `uv_signal_t` per signum; ev
 every delivery. There is no `AlreadyWatched` failure mode and no race on the install, and a fresh runtime in the same
 process installs its own handlers.
 
+Sending a signal and watching one are different capabilities in one numbering, and the types carry the difference:
+`Signal.watch` takes a `CatchableSignal`, so `Signal.watch(SignalNumber.SIGKILL)` is a compile error rather than a
+subscription that can never fire. `SIGKILL` and `SIGSTOP` are `SignalNumber` alone; every other constant this platform
+defines is a `CatchableSignal`, and a `CatchableSignal` flows into any `SignalNumber` position. Narrow a number that
+came from configuration with `CatchableSignal.of(n)`.
+
+`SignalNumber` is a configuration value too: a `ValueCodec[SignalNumber]` reads a name with or without the `SIG` prefix
+in any case (`SIGTERM`, `term`, `SigTerm`) or a decimal in range, and renders the platform's own name back - or the
+decimal for a valid number it does not name. `SignalNumber.termination` is the platform's shutdown set, which
+`Signal.termination` merges into one stream.
+
 ### AsyncSignal
 
-`AsyncSignal.resource` gives a cross-fibre / cross-thread wake-up - a cats-effect-backed convenience (typed errors, a
-`Resource` lifecycle, coalescing), not a libuv handle. `signal.fire`, from any fibre or thread, surfaces on the
-`signal.fires` stream. A capacity-one circular buffer coalesces: rapid fires collapse to a single pending wake-up - an
-edge-triggered signal, not a counter. `fires` is drained by a single subscriber; a second concurrent consumer fails
-fast with `EmileError.IO.ConflictingOperation`.
+`AsyncSignal.create` gives a cross-fibre coalescing wake-up - a cats-effect convenience, not a libuv handle. It holds
+nothing native and has nothing to release, so it is a value rather than a resource. `signal.fire`, from any fibre,
+surfaces on the `signal.fires` stream; a capacity-one circular buffer coalesces, so rapid fires collapse to a single
+pending wake-up - an edge-triggered signal, not a counter. `fires` runs until its own consumer stops and is drained by
+a single subscriber; a second concurrent consumer fails fast with `EmileError.IO.ConflictingOperation`. A thread the
+Scala Native runtime did not create must not touch it - [`Inbox`](#embedding-emile-in-a-host-application) is that
+crossing.
 
 ### DNS
 
 ```scala
 import com.comcast.ip4s.*
 
-DNS.resolve(host"example.com", port"443"): EmIO[EmileError.DNS, NonEmptyList[SocketAddress[IpAddress]]]
-DNS.resolve(host"example.com"):             EmIO[EmileError.DNS, NonEmptyList[IpAddress]]
-DNS.reverse(ip"127.0.0.1"):                  EmIO[EmileError.DNS, Hostname]
+DNS.resolve(host"example.com", port"443"): Eff[EmileError.DNS, NonEmptyList[SocketAddress[IpAddress]]]
+DNS.resolve(host"example.com"):             Eff[EmileError.DNS, NonEmptyList[IpAddress]]
+DNS.reverse(ip"127.0.0.1"):                  Eff[EmileError.DNS, Hostname]
 ```
 
 emile deliberately does not publish a `given com.comcast.ip4s.Dns[IO]`: ip4s seals that abstraction. Code reaching for
@@ -332,29 +392,34 @@ which also carry the typed `EmileError.DNS` channel.
 ### FDPoll
 
 ```scala
-FDPoll.resource(fd, Set(FDEvent.Readable, FDEvent.Disconnect)).use: poll =>
-  poll.await                 // EmIO[EmileError.IO, Set[FDEvent]] - the next readiness, once
-  poll.awaits.compile.drain  // EmStream[EmileError.IO, Set[FDEvent]] - readiness, re-armed per element
+FDPoll.watch(fd, Set(FDEvent.Readable, FDEvent.Disconnect)).use: poll =>
+  poll.await                 // Eff[EmileError.IO, Set[FDEvent]] - the next readiness, once
+  poll.awaits.compile.drain  // EffStream[EmileError.IO, Set[FDEvent]] - readiness, re-armed per element
 ```
 
-Backed by `uv_poll_t` - readiness on a foreign file descriptor that emile does not own (the descriptor must stay
-open for the resource's lifetime). `await` is one-shot; `awaits` holds the same handle across deliveries, for a
-descriptor watched repeatedly without re-acquiring. `uv_poll` is level-triggered, so `awaits` disarms between
-elements and re-arms on the next pull - a slow consumer cannot busy-loop the poll, and re-arming still catches a
-descriptor that is already ready. Readiness is a single shared condition, so a watcher serves one waiter: do not run
-`await` / `awaits` concurrently on one watcher. Using the watcher after its resource has released is a typed
-`EmileError.IO.AlreadyClosed`.
+Backed by `uv_poll_t` - readiness on a file descriptor emile did not open. Admission says who owns it: `watch` BORROWS
+the descriptor, so the caller keeps it open for the resource's lifetime and closes it afterwards; `adopt` TAKES it, and
+emile closes it when the watcher releases, after the poll handle's own close has completed. A descriptor is refused
+before libuv sees it if its kind is not pollable - a regular file or a directory is `EmileError.IO.InvalidArgument
+("descriptor kind is not pollable")`, one case on every Unix, where the backends' own codes differ and collide with
+unrelated misuse.
+
+`await` is one-shot; `awaits` holds the same handle across deliveries, for a descriptor watched repeatedly without
+re-acquiring. `uv_poll` is level-triggered, so `awaits` disarms between elements and re-arms on the next pull - a slow
+consumer cannot busy-loop the poll, and re-arming still catches a descriptor that is already ready. Readiness is a
+single shared condition, so a watcher serves one waiter: do not run `await` / `awaits` concurrently on one watcher.
+Using the watcher after its resource has released is a typed `EmileError.IO.AlreadyClosed`.
 
 ### FS
 
 ```scala
-import boilerplate.effect.EffIO
+import boilerplate.effect.Eff
 import cats.effect.IO
 import emile.*
 
 // Reload-on-change: re-read the path on each coalesced pulse (watch a directory, see the caveat below).
 FS.watch(java.nio.file.Path.of("/etc/myapp")).use: watcher =>
-  watcher.changes.evalMap(_ => EffIO.liftF(IO.println("config changed - reloading"))).compile.drain
+  watcher.changes.evalMap(_ => IO.println("config changed - reloading")).compile.drain
 ```
 
 `FS.watch` uses inotify (`uv_fs_event_t`); `FS.poll(path, interval)` stat-polls instead, for paths inotify cannot serve
@@ -370,9 +435,18 @@ Each `FSEvent` carries the `Set[FSChange]` observed - `Renamed` (an entry create
 `Changed` (an entry's contents or attributes) - and, when the platform supplies one, the affected entry's `filename`.
 A libuv watch error ends either stream on its typed `EmileError.IO` channel.
 
-Filesystem watching is inherently lossy - the kernel can drop events on overflow, and an inotify watch detaches when
-its file is replaced by rename - so prefer watching a **directory** over a single file, and use `changes` + a re-scan
-where you must not miss a change (a re-scan reads current state regardless of how many notifications coalesced).
+What the backend can and cannot tell a watcher varies by platform and by how the watcher was made, so read it from the
+watcher rather than assuming it: `watcher.caps` is a `WatchCaps(recursion, overflow, identity)`. An `FS.watch` watcher
+on Linux reports `Recursion.None` (a subtree needs a watch per directory), `Overflow.Silent` (a burst that outruns the
+kernel queue loses changes with NO signal at all), and `PathIdentity.GivenPath`. An `FS.poll` watcher reports
+`Overflow.Coalesced` instead: it has no queue to overflow, comparing the path's stat at each interval, so several
+changes within one interval surface as one report and an intermediate state is never seen - but a change that persists
+is never lost.
+
+Filesystem watching is therefore inherently lossy - and an inotify watch also detaches when its file is replaced by
+rename - so prefer watching a **directory** over a single file, and where `caps.overflow` is `Overflow.Silent` drive
+anything that must not miss a change from `changes` + a re-scan (a re-scan reads current state regardless of how many
+notifications coalesced or were dropped).
 `events` is lossless only while the consumer keeps up; for sustained high churn use `changes`, which keeps at most one
 pulse outstanding. The platform also coalesces rapid changes and may omit the entry name, so any further debouncing is
 the consumer's concern. `FS.poll` is coarser still: it reports only the watched path's own stat transitions (no entry
@@ -382,16 +456,26 @@ Beyond watching, `FS` carries the path-scoped filesystem operations, each typed 
 threadpool:
 
 ```scala
-FS.stat(path)      // EmIO[..., FileStatus]      - full stat; lstat does not follow a final symlink
-FS.statfs(path)    // EmIO[..., FileSystemInfo]  - capacity of the holding filesystem
-FS.exists(path)    // EmIO[..., Boolean]         - FS.access(path, mode) for a specific FileAccess
-FS.realpath(path)  // EmIO[..., Path]            - canonical absolute path
-FS.list(dir)       // EmStream[..., DirEntry]    - streamed one bounded batch at a time, constant memory
+FS.stat(path)      // Eff[..., FileStatus]      - full stat; lstat does not follow a final symlink
+FS.statfs(path)    // Eff[..., FileSystemInfo]  - capacity of the holding filesystem
+FS.exists(path)    // Eff[..., Boolean]         - FS.access(path, mode) for a specific FileAccess
+FS.realpath(path)  // Eff[..., Path]            - canonical absolute path
+FS.list(dir)       // EffStream[..., DirEntry]    - streamed one bounded batch at a time, constant memory
 ```
 
-Mutations mirror the shell tools: `chmod`, `chown` / `lchown`, `setTimes` (each timestamp an `At`, `Now`, or `Omit`),
-`unlink`, `rename`, `copy` (with `CopyOptions` for overwrite and reflink), `link` / `symlink` / `readlink`, and
-`mkdir` / `rmdir`. `access` and `exists` answer `false` for a missing or forbidden path rather than raising, so the
+Mutations mirror the shell tools: `chmod`, `chown` / `lchown`, `setTimes` (each timestamp a `SetTime` - `At`, `Now`,
+or `Omit`), `unlink`, `rename`, `copy` (with `CopyOptions` for overwrite and reflink), `link` / `symlink` /
+`readlink`, and `mkdir` / `rmdir`. The mode-bits and ownership family speaks in vocabulary types rather than raw
+integers - `FS.chmod(path, Permissions.ownerWrite)`, `FS.chown(path, uid, gid)` over `Uid` and `Gid` - and the "leave
+this one unchanged" idiom is an overload, `FS.chown(path, owner)` or `FS.chown(path, group)`, never a sentinel a
+caller could pass by accident. Scala has no octal literal, so a mode is written as its three `RWX` positions in
+`chmod`'s own order - `Permissions(RWX.rw, RWX.r, RWX.r)` is `0644`, and `RWX.r | RWX.w` unions bits where a position
+is assembled rather than named. Four presets cover the everyday modes (`ownerWrite` `0644`, `ownerWriteTraverse`
+`0755`, `ownerOnly` `0600`, `groupShared` `0660`), and `Permissions` reads octal text (`0644` or `644`) for a mode
+that comes from configuration. The triple reaches the nine ordinary bits; setuid, setgid, and the sticky bit sit above
+them, so a mode carrying one is built from its `Int` word instead.
+
+`access` and `exists` answer `false` for a missing or forbidden path rather than raising, so the
 everyday question is not exception-shaped; a create-exclusive collision, a non-empty `rmdir`, and their kin surface as
 the typed `AlreadyExists`, `DirectoryNotEmpty`, `NotADirectory`, and `IsADirectory`.
 
@@ -402,7 +486,8 @@ persists.
 
 `FileStatus` is the full `stat` record - `size`, `mode`, ids, and the access, modification, change, and creation times
 as `FileTime` (epoch seconds plus nanoseconds, ordered, no `java.time` dependency) - with `isFile` / `isDirectory` /
-`isSymlink` and a `permissions` accessor.
+`isSymlink`. Its `permissions` reads the mode word back as the same `Permissions` the setters take, so
+`FS.chmod(path, p) *> FS.stat(path)` yields a status whose `permissions` equals `p` with nothing to unwrap.
 
 ### OpenFile
 
@@ -412,19 +497,19 @@ import emile.*
 
 // Read (the file must already exist).
 OpenFile.open(java.nio.file.Path.of("payload.bin")).use: file =>
-  file.read(65536)  // EmIO[EmileError.IO, Option[Chunk[Byte]]] - advances the position; None at EOF
-  file.reads        // EmStream[EmileError.IO, Byte] - the whole file from the current position
-  file.size         // EmIO[EmileError.IO, Long]
+  file.read(65536)  // Eff[EmileError.IO, Option[Chunk[Byte]]] - advances the position; None at EOF
+  file.reads        // EffStream[EmileError.IO, Byte] - the whole file from the current position
+  file.size         // Eff[EmileError.IO, Long]
 
 // Open with a mode to create, truncate, or append.
 OpenFile.open(path, OpenMode.Write).use: file =>
-  file.write(Slice.of(record))                // EmIO[EmileError.IO, Unit] - at the current position
+  file.write(Slice.of(record))                // Eff[EmileError.IO, Unit] - at the current position
   file.write(Slice.of(record), offset = 128L) // positioned, without moving the position
   file.truncate(0L) *> file.sync              // ftruncate + fsync
 ```
 
 `OpenFile` wraps a `uv_file`. `open(path)` is read-only and requires the file to exist; `open(path, mode)` and
-`open(path, mode, permissions)` open per an `OpenMode` - the presets `Read`, `Write` (create then truncate), `Append`
+`open(path, mode, permissions)` - the last taking a `Permissions` - open per an `OpenMode` - the presets `Read`, `Write` (create then truncate), `Append`
 (create then append), `CreateNew` (create, failing `AlreadyExists` if present), and `ReadWrite` - each an orthogonal set
 of the six `open(2)` behaviours, so no invalid flag combination is expressible. The descriptor closes when the Resource
 releases, and one open file may serve many operations.
@@ -458,8 +543,8 @@ Tty.guess(0)  // FdKind: Tty | Pipe | File | Tcp | Udp | Unknown
 Tty.isTty(1)  // Boolean - the isatty short-circuit
 
 Tty.open(0).use: tty =>
-  tty.size                 // EmIO[EmileError.IO, WinSize] - WinSize(cols, rows)
-  tty.resizes              // EmStream[EmileError.IO, WinSize] - current size, then one reading per SIGWINCH
+  tty.size                 // Eff[EmileError.IO, WinSize] - WinSize(cols, rows)
+  tty.resizes              // EffStream[EmileError.IO, WinSize] - current size, then one reading per SIGWINCH
   tty.raw.use: _ =>        // raw input while held; cooked mode restored on release
     tty.reads.through(render)
 ```
@@ -508,15 +593,18 @@ builders fill in the rest:
 | `inheritStdin` / `ignoreStdin` (and the `Stdout` / `Stderr` forms) | share the parent's descriptor / redirect to `/dev/null` |
 | `env(Env.Replace(vars))` / `env(Env.Extend(overrides))` | replace the environment / merge overrides onto the parent's (libuv has no merge, so `Extend` merges emile-side) |
 | `cwd(path)` | run in `path` rather than the parent's directory |
-| `credentials(uid, gid)` | `setuid` / `setgid` the child (needs the privilege to switch) |
+| `credentials(owner, group)` | `setuid` / `setgid` the child to a `Uid` / `Gid` (needs the privilege to switch) |
 | `onExit(policy)` | the resource-release policy (below) |
 | `extraFds(fds)` | descriptors beyond stdio (below) |
 
 `p.status` awaits the child's `ExitStatus` - `Exited(code)` or `Signaled(signal)`, the two mutually exclusive; `p.tryStatus`
 polls it without blocking. Stream end and process exit have **no guaranteed order**, so await each independently rather
-than treating one as implying the other. `p.kill(signal)` signals the child, and signalling one already exited and reaped
-is `EmileError.IO.AlreadyClosed`. Spawn failure is synchronous and typed `EmileError.Spawn` - `NotFound` for an
-unresolvable executable, `PermissionDenied` for a non-executable one.
+than treating one as implying the other. `p.pid` is a `Pid`. Spawn failure is synchronous and typed `EmileError.Spawn` -
+`NotFound` for an unresolvable executable, `PermissionDenied` for a non-executable one.
+
+Bringing a child down splits by what is real on every platform. `p.kill` is unconditional, immediate termination - a
+child cannot decline it - and is `SIGKILL` here. `p.signal(signum)` sends any signal, which only a platform with real
+signals can offer. Either against a child already exited and reaped is `EmileError.IO.AlreadyClosed`.
 
 On release the config's `OnExit` policy brings the child down, then it is reaped and its handle closed:
 
@@ -529,18 +617,20 @@ On release the config's `OnExit` policy brings the child down, then it is reaped
 
 `extraFds(fds)` wires descriptors beyond stdio, the nth entry (0-based) becoming the child's descriptor `3 + n`:
 
-- `ExtraFd.Piped(direction)` - emile creates the pipe; the parent end is `p.extraInput(fd)` (a stream the child reads)
-  or `p.extraOutput(fd)` (one it writes), a duplex exposing both.
+- `ExtraFd.Piped(direction)` - a `PipeDirection` of `Read`, `Write`, or `Duplex`; emile creates the pipe, and the
+  parent end is `p.extraInput(fd)` (a stream the child reads) or `p.extraOutput(fd)` (one it writes), a duplex
+  exposing both.
 - `ExtraFd.InheritFd(fd)` - an existing descriptor duplicated into the child. **It MUST be created close-on-exec.**
   libuv clears close-on-exec only on the descriptors it explicitly wires, so a non-`O_CLOEXEC` pipe leaks its other end
   into the child, which then never sees end-of-file - an observed deadlock. Create the pipe with `O_CLOEXEC` and close
   the parent's own ends yourself.
 
 `Process.spawnDetached(config)` runs the child in its own session, unreferenced from the loop so the runtime need not
-stay alive for it, and returns a `Detached` (its `pid` and `kill`) rather than a resource. Its standard streams must be
-inherited or ignored - a detached child has no owner for a pipe - so a piped stream is rejected with
+stay alive for it, and returns a `Detached` (its `pid`, `kill`, and `signal`) rather than a resource. Its standard
+streams must be inherited or ignored - a detached child has no owner for a pipe - so a piped stream is rejected with
 `EmileError.Spawn.InvalidArgument`. A detached child the runtime outlives is reaped when it exits; one that outlives the
-runtime becomes a zombie until the parent process exits.
+runtime becomes a zombie until the parent process exits. Both `kill` and `signal` act by pid rather than through a
+handle, so a pid the kernel has recycled could in principle be signalled instead - inherent to detached signalling.
 
 `Process.disableStdioInheritance` sets close-on-exec on every descriptor the process has already inherited, so they do
 not leak into later children. It is best-effort and process-global; call it once at startup, before any emile descriptor
@@ -551,8 +641,8 @@ exists, and rely on creating handed-off descriptors close-on-exec as the load-be
 ```scala
 import boilerplate.Slice
 
-Random.bytes(32)            // EmIO[EmileError.IO, Array[Byte]] - a fresh array of system-CSPRNG bytes
-Random.fill(Slice.of(buf))  // EmIO[EmileError.IO, Unit]        - fill a caller buffer in place
+Random.bytes(32)            // Eff[EmileError.IO, Array[Byte]] - a fresh array of system-CSPRNG bytes
+Random.fill(Slice.of(buf))  // Eff[EmileError.IO, Unit]        - fill a caller buffer in place
 ```
 
 `Random` draws cryptographically strong bytes from the system CSPRNG (`uv_random`, backed by `getrandom`), on libuv's
@@ -563,11 +653,54 @@ generator owns the security-critical randomness rather than two coexisting on on
 ### Net
 
 ```scala
-Net.interfaces  // EmIO[EmileError.IO, List[InterfaceAddress]]
+Net.interfaces  // Eff[EmileError.IO, List[InterfaceAddress]]
 ```
 
 `Net.interfaces` enumerates the host's active network interfaces - one `InterfaceAddress` per bound address, carrying the
 ip4s `address` and `netmask`, the hardware address (absent for a loopback), and whether the interface is internal.
+
+### Service manager integration
+
+```scala
+import emile.*
+
+// Report readiness once the listener is actually accepting - not when the process started.
+TCP.bind(addr, TCPOptions.server).use: server =>
+  Systemd.notify(Systemd.NotifyMessage.Ready) *> serve(server)
+```
+
+`Systemd` speaks the `sd_notify` protocol directly - one datagram per call, no libsystemd. `notify` takes one or more
+`NotifyMessage`s and sends them as a single notification: `Ready`, `Reloading` (which carries the `CLOCK_MONOTONIC`
+timestamp the manager synchronises reload cycles on), `Stopping`, `Status.of(text)`, `Watchdog`, `WatchdogTrigger`,
+`ExtendTimeout(duration)`, `MainPid(pid)`, `Errno(code)`, `BusError.of(name)`, and `Custom.of(key, value)` for a private
+extension in the `X_` namespace the protocol reserves.
+
+Whether the process is supervised at all is a startup fact, read once from `Systemd.socket`: where it is `None`,
+`notify` returns without sending, so a service runs unchanged outside systemd and no call site branches on it.
+`Systemd.watchdog` is the interval the manager expects a ping within, or `None` - send one every HALF of it, since the
+manager measures from the previous ping. `Systemd.heartbeat(healthy)` is that loop: it pings for as long as `healthy`
+answers true and completes the first time it does not, at which point the manager's interval elapses and its configured
+action runs. The ping attests the application's own health, which is why it takes `healthy` rather than pinging on a
+timer regardless; run it under `.background` or race it with the application body.
+
+Every assignment that carries free text is constructed through an `of` that refuses a newline, because a newline in a
+value would inject a further protocol line; the same invariant is enforced again when the datagram is assembled.
+
+A socket-activated service is handed its listening descriptors rather than binding them. `Systemd.listenFds` CLAIMS
+them - reporting them with the names their socket units gave them, marking each close-on-exec so a child does not
+inherit the listeners, and removing the three `LISTEN_*` variables so a child does not believe itself activated. It is
+therefore an effect, and a second call answers `Nil`; call it before spawning any child.
+`Systemd.activated` stays true either way, so a layer that finds `Nil` can tell "another layer claimed them already"
+from "never activated at all". `TCP.adopt` / `IPC.adopt` turn a claimed descriptor into a server:
+
+```scala
+Systemd.listenFds.flatMap:
+  case activated :: _ => TCP.adopt(activated.fd, TCPOptions.server).use(serve)
+  case Nil            => TCP.bind(addr, TCPOptions.server).use(serve)
+```
+
+The descriptor's ownership passes to the handle and it closes with the server; the caller must not close it. The same
+mechanism adopts a descriptor inherited by any other means - inetd-style activation needs no environment parse at all.
 
 ## Timeouts, retries, and limits
 
@@ -577,7 +710,8 @@ substrate the typed-error channel already rides:
 - **Timeout** - `eff.timeout(5.seconds, onTimeout)` bounds a typed effect, raising the error you name; or
   `eff.absolve.timeout(5.seconds)` on the plain `IO` for a `TimeoutException`. Wrap a connect, a single read, or a whole
   `serve` handler.
-- **Retry** - `EffIO.retry(TCP.connect(addr).use(run), maxRetries = 3)` re-runs a typed effect on failure.
+- **Retry** - `Eff.retry(eff, policy)` re-runs a typed effect on failure; `EffResource.retry(resource, policy)` re-runs
+  an ACQUISITION alone, leaving what the resource is used for untouched.
 - **Connection limit** - `accepted.parEvalMapUnordered(n)(_.use(handler))`, or `serve(n, ...)`, caps concurrent handlers
   at `n`.
 - **Ephemeral port** - bind to port `0`, then read the kernel-assigned port back from `server.address`.
@@ -589,11 +723,10 @@ substrate the typed-error channel already rides:
 A connect failure is `EmileError.HostConnect | EmileError.IO` (or `EmileError.Connect | EmileError.IO` for the address
 overload). `hostConnect.transient` says whether a fresh attempt might succeed with no operator action - a refused or
 unreachable peer, ephemeral-port exhaustion, fd pressure, a resolver's temporary failure. A connect retry is safe by
-construction - a fresh attempt has no side effect beyond the attempt - so it composes with a bounded, jittered policy
-at the effect level:
+construction - a fresh attempt has no side effect beyond the attempt - so it composes with a bounded, jittered policy:
 
 ```scala
-import boilerplate.effect.{EffIO, RetryPolicy}
+import boilerplate.effect.{EffResource, RetryPolicy}
 import scala.concurrent.duration.*
 
 val policy = RetryPolicy.fullJitter(20.millis).withMaxAttempts(10).withMaxDelay(2.seconds)
@@ -603,24 +736,33 @@ def transientConnect(e: EmileError.Connect | EmileError.IO): Boolean = e match
   case hc: EmileError.HostConnect => hc.transient
   case _: EmileError.IO           => false
 
-val connected: EmIO[EmileError.Connect | EmileError.IO, Unit] =
-  EffIO.retry(TCP.connect(addr).use(handle), policy, retryOn = transientConnect)
+val reconnecting: EffResource[EmileError.Connect | EmileError.IO, TCPSocket] =
+  EffResource.retry(TCP.connect(addr), policy, retryOn = transientConnect)
+
+reconnecting.use(handle)
 ```
+
+Retry the RESOURCE, not the whole `use`. `EffResource.retry` re-runs acquisition alone: a failure to connect is retried,
+and a failure inside `handle` - a half-processed request, a partially written response - is not silently repeated
+against a fresh connection. Wrapping `TCP.connect(addr).use(handle)` in `Eff.retry` would replay the handler too, which
+is only correct where the handler is itself idempotent.
 
 Mid-stream `EmileError.IO` failures carry no `transient` predicate: whether an in-flight request may be retried turns
 on idempotency a boolean cannot express, so stream-level retry belongs at the request or pool layer, not on the error.
 
 ## Typed errors as values
 
-emile's effect alias is `EmIO[+E <: Throwable, +A] = boilerplate.effect.EffIO[E, A]`, covariant in both `E` and `A`.
-`E` is a compile-time phantom: a failure rides `IO`'s own `Throwable` channel, so the success path allocates no
-`Either` and `.absolve` is an identity. Every fallible operation publishes its precise error type:
+emile's effect is `boilerplate.effect.Eff[+E <: Throwable, +A]`, covariant in both `E` and `A`. `E` is a compile-time
+phantom: a failure rides `IO`'s own `Throwable` channel, so the success path allocates no `Either` and `.absolve` is an
+identity. `Eff[E, A]` is a SUPERTYPE of `IO[A]`, so a plain `IO` flows into a typed position with no lift call, and
+`EffResource[+E, +A]` is a supertype of `Resource[IO, A]` and covariant in `E`, so a resource widens to a broader error
+channel by subtyping. Every fallible operation publishes its precise error type:
 
 ```scala
-def bind(addr: SocketAddress[IpAddress]): EmResource[EmileError.Bind, TCPServer]
-def connect(addr: SocketAddress[IpAddress]): EmResource[EmileError.Connect | EmileError.IO, TCPSocket]
-def connect(host: Host, port: Port): EmResource[EmileError.HostConnect | EmileError.IO, TCPSocket]
-def read(maxBytes: Int): EmIO[EmileError.IO, Option[Chunk[Byte]]]
+def bind(addr: SocketAddress[IpAddress]): EffResource[EmileError.Bind, TCPServer]
+def connect(addr: SocketAddress[IpAddress]): EffResource[EmileError.Connect | EmileError.IO, TCPSocket]
+def connect(host: Host, port: Port): EffResource[EmileError.HostConnect | EmileError.IO, TCPSocket]
+def read(maxBytes: Int): Eff[EmileError.IO, Option[Chunk[Byte]]]
 ```
 
 A `connect` result is a union: the connect itself fails with `Connect` (or `HostConnect` for the hostname overload),
@@ -628,25 +770,36 @@ while a failure to apply `TCPOptions` to the now-established socket surfaces as 
 socket-option error, not a connect one.
 
 `EmileError` is a sealed hierarchy with sub-traits per operation family (`Bind`, `Connect`, `DNS`, `IO`, `HostConnect`,
-`Runtime`); each carries named domain cases plus a `System(code: ErrorCode)` for unanticipated libuv codes and an
-`Unexpected(cause: Throwable)` for non-`EmileError` defects. `EmileError <: Exception`, so projecting onto plain `IO`'s
-`Throwable` channel via `.absolve` is lossless - the carried value remains pattern-matchable. Every case is a type as
-well as a value, so a channel can name exactly the failures it carries - for example
-`EmIO[EmileError.IO.EndOfStream | EmileError.IO.ConnectionReset, A]`.
+`Runtime`); each carries named domain cases plus a `System(code: ErrorCode)` for libuv codes with no dedicated case and
+an `Unexpected(cause: Throwable)` for non-`EmileError` defects. `EmileError <: Exception`, so projecting onto plain
+`IO`'s `Throwable` channel via `.absolve` is lossless - the carried value remains pattern-matchable. Every case is a
+type as well as a value, so a channel can name exactly the failures it carries - for example
+`Eff[EmileError.IO.EndOfStream | EmileError.IO.ConnectionReset, A]`.
 
-Because the failure rides `IO`'s own channel, the cats-effect and fs2 error combinators see it: `handleErrorWith` over
-an `EmStream` recovers a typed `EmileError` as well as a defect, a `Resource` finaliser observes `ExitCase.Errored`,
-and a typed failure in one branch of `IO.both` cancels the other. To act on defects alone, reify the typed channel
-first: `eff.either.attempt` yields `Left(defect)` and `Right(Left(typed))`.
+`ErrorCode` names every code libuv can produce - all 85 of them, without libuv's `UV_` prefix and typed rather than
+left as integers - so matching a `System(code)` against a named constant is what it looks like:
 
-The companion stream and resource aliases follow the same shape:
+```scala
+socket.write(chunk).either.map:
+  case Left(EmileError.IO.System(ErrorCode.ENOTSUP)) => // the kernel refused the operation outright
+  case Left(other)                                   => // some other typed failure
+  case Right(())                                     => ()
+```
 
-| Alias                          | = | Variance in `E` |
-|---|---|---|
-| `EmIO[+E <: Throwable, +A]`    | `EffIO[E, A]`            | covariant |
-| `EmStream[+E <: Throwable, +A]`| `Stream[EffIO.Of[E], A]` | covariant |
-| `EmResource[E <: Throwable, A]`| `Resource[EffIO.Of[E], A]` | invariant (widen with `r.widen[E2]`) |
-| `EmPipe[E <: Throwable, -I, +O]`| `Pipe[EffIO.Of[E], I, O]` | invariant; apply with `through` |
+Each value is read from the libuv header your build compiles emile against, never transcribed, except that Linux's
+`EFTYPE` is the kernel's number whatever that header defines. `code.errnoName`, `code.errnoMessage`, and
+`ErrorCode.describe(code)` render one for a log, from emile's own table, so a constant's name is the one it is declared
+under even where the libuv binary you link predates that header.
+
+Because the failure rides `IO`'s own channel, the cats-effect and fs2 error combinators see it: fs2's own
+`handleErrorWith` and `attempt` on a stream take a typed `EmileError` and a defect alike, a `Resource` finaliser
+observes `ExitCase.Errored`, and a typed failure in one branch of `IO.both` cancels the other. To act on defects alone,
+reify the typed channel first: `eff.either.attempt` yields `Left(defect)` and `Right(Left(typed))`.
+
+emile's streams and pipes are `boilerplate-fs2`'s, which emile depends on: `EffStream[+E, +A]` is `Stream[Eff.Of[E], A]`
+and `EffPipe[E, -I, +O]` is `Pipe[Eff.Of[E], I, O]`, both in `boilerplate.stream`. A stream widens to a wider channel by
+ascription; a pipe is invariant in `E`, so `widen` claims it at a wider one. On a stream, `catchAll`, `reify` and
+`mapError` (from `import boilerplate.stream.*`) observe the typed channel and let a defect through.
 
 ### Bringing your own error type
 
@@ -659,7 +812,7 @@ enum AppError extends Exception:
   case Rejected
   case Malformed(at: Int)
 
-val consumed: EmIO[EmileError.IO | AppError, Unit] =
+val consumed: Eff[EmileError.IO | AppError, Unit] =
   socket.consume(slice => if slice.length > 0 then Right(()) else Left(AppError.Rejected))
 
 consumed.either.map:
@@ -672,24 +825,24 @@ To recover just your own error and leave emile's propagating, `catchOnly` narrow
 here `EmileError.IO`, inferred from the union:
 
 ```scala
-val recovered: EmIO[EmileError.IO, Unit] =
-  consumed.catchOnly((app: AppError) => EffIO.succeed(()))   // AppError handled; a read failure stays typed
+val recovered: Eff[EmileError.IO, Unit] =
+  consumed.catchOnly((app: AppError) => Eff.succeed(()))   // AppError handled; a read failure stays typed
 ```
 
 `catchOnly` (recover one arm of a union error), `catchSome` (recover the errors a `PartialFunction` handles, the rest
 pass through), and the other typed-error combinators come from `boilerplate.effect`.
 
-Observing a typed channel tests the raised `Throwable` against `E`, so `E` must be testable at run time: a sealed root,
-or a union of classes. Name a case by its class, never by a singleton type - a union of singleton types
-(`Rejected.type | Malformed.type`) erases to one arm ([scala/scala3#22950](https://github.com/scala/scala3/issues/22950)),
-and a value of any other arm fails its own test, reaching `serve`'s `onError` as an `Unexpected` defect rather than the
-typed error it is. An `enum` is safe, as is a sealed root
-whose payload-free cases are `sealed abstract class Rejected private ()` with `case object Rejected extends Rejected` -
-the shape `EmileError` itself uses. Wrapping `serve` in a helper that is generic in `E` means propagating its
-`using TypeTest[Throwable, E]`.
+`serve` tests the raised `Throwable` against `E` through boilerplate's `ErrorTest`, derived for any concrete channel: a
+class by its class, a `case object` by identity, a union arm by arm. An `enum`, a sealed root, or a union mixing classes
+and objects (`Rejected.type | Malformed`) is therefore observed soundly. A channel that cannot be tested honestly - an
+abstract `E` with no evidence in scope, or an intersection inferred from branches that fail with unrelated errors - is a
+compile error, and declaring the precise union is the remedy. emile's own payload-free cases are each a class with its
+object, so they are named without `.type`. A helper that wraps `serve` generically in `E` takes `using ErrorTest[E]`,
+fixes `E` from a parameter listed before it, and adds an overload for the infallible case: an `E` left to inference
+there is solved to `Throwable`, whose test takes every defect.
 
 Since `EmileError.IO | EmileError.IO` is just `EmileError.IO`, a callback whose own errors are `EmileError.IO` leaves
-you a plain `EmIO[EmileError.IO, A]` to match - no union to unwrap.
+you a plain `Eff[EmileError.IO, A]` to match - no union to unwrap.
 
 ## Loop tuning
 
@@ -716,7 +869,7 @@ effect onto the runtime's **offload lane** - a bounded compute pool, one thread 
 stays free to service I/O; the continuation returns to the runtime and the typed-error channel is preserved.
 
 ```scala
-val digest: EmIO[EmileError.IO, Array[Byte]] = expensiveHash(payload).offload
+val digest: Eff[EmileError.IO, Array[Byte]] = expensiveHash(payload).offload
 ```
 
 Reserve it for genuinely CPU-bound steps. The boundary between the ways to move work off a loop worker:
@@ -731,6 +884,61 @@ Reserve it for genuinely CPU-bound steps. The boundary between the ways to move 
 Lane parallelism is a throughput knob, `offloadParallelism` (default: available processors), set through
 `EmileIOApp.offloadParallelism`, `Emile.runtime(config, offloadParallelism)`, or
 `LibUVPollingSystem(config, offloadParallelism)`.
+
+## Embedding emile in a host application
+
+A host application that owns the process - a UI toolkit's event loop, a foreign-language runtime, a C ABI - drives
+emile through two seams. `Emile.unsafeRuntime()` builds the runtime with the caller owning its shutdown, where the
+`Resource` forms have no ambient runtime to run in:
+
+```scala
+val runtime = Emile.unsafeRuntime()   // create on the thread that initialised the Scala Native runtime
+// ... program.unsafeRunAndForget()(using runtime) ...
+runtime.shutdown()                    // from any thread the runtime created or registered
+```
+
+Three rules bound it, and breaking any of them is a native fault rather than an exception: create it on the thread that
+initialised the Scala Native runtime; shut it down from a thread the runtime created or registered; and never enter
+Scala from a thread the runtime did not create.
+
+That last rule is why a host thread cannot simply call in. `Inbox` is the crossing that respects it: the post side is C
+that emile ships, so a host thread executes no Scala at all, and the first Scala on the path runs on the loop thread
+after libuv has woken it.
+
+```scala
+Inbox.resource(capacityBytes = 64 * 1024, maxMessage = 4096).use: inbox =>
+  // Hand inbox.unsafeHandle to the host; it posts through the C entry below.
+  inbox.consume(slice => Right(dispatch(slice)))   // drains on the loop thread, one borrowed slice per message
+```
+
+From C, including the header emile ships beside its implementation:
+
+```c
+#include "emile_inbox.h"
+
+int emile_inbox_post(emile_inbox* inbox, const unsigned char* bytes, size_t len);
+```
+
+`emile_inbox_post` is safe from ANY thread, including one the Scala Native runtime never created. It answers
+`EMILE_INBOX_ACCEPTED` (0), or one of three refusals the host acts on differently: `EMILE_INBOX_FULL` (1) is worth
+retrying once the loop has drained, `EMILE_INBOX_OVERSIZE` (2) never fits, and `EMILE_INBOX_CLOSED` (3) means stop
+posting. `capacityBytes` is a byte budget, not a message count, and a `maxMessage` that would not fit within half of it
+is refused at construction - the ring pads on wrap, so a larger message could be refused even on an empty ring.
+
+`consume` hands each message to its callback as a borrowed `Slice` in post order, running inline on the owning worker,
+so the callback must neither block nor retain its slice past returning. A zero-length message is a message like any
+other. A `Left(e)` is terminal, and the refused message STAYS in the inbox for the next `consume`; a consumer that
+judges a message unprocessable reports it and answers `Right(())`, which is what skips it; a callback returning
+`Unit` rather than an `Either` is the form for a dispatch that cannot refuse. `inbox.chunks(buffered)` is
+the copy-out convenience for a consumer that must keep a message past the callback: it holds at most `buffered`
+messages, then stops draining, and the host is refused with `EMILE_INBOX_FULL` once the ring itself fills. What it has
+copied out but not yet handed on belongs to the stream, so ending or cancelling one discards that much - a consumer
+that must lose nothing across a restart drains with `consume`, which leaves every undelivered message in the ring.
+Either drain is single-subscriber.
+
+The embedder must stop posting before the inbox's resource releases. Release refuses late posts and waits for the ones
+already in flight, but a host that keeps posting after release holds a pointer to freed memory. A runtime that shuts
+down with the inbox still open closes it and keeps its memory, so a post after that answers `EMILE_INBOX_CLOSED`.
 
 ## Observability
 
@@ -751,7 +959,7 @@ operation), while `write` and `connect` also carry an outstanding count. Threadp
 
 Streaming compression over vendored C codecs - zlib-ng, brotli, and zstd - as fs2 pipes and stateful sessions.
 Compression is pure CPU work between byte streams: these modules depend on emile's stream and error vocabulary, never on
-the loop, so they compose anywhere an `EmStream` does. The core `emile-compress` module carries the shared
+the loop, so they compose anywhere an `EffStream` does. The core `emile-compress` module carries the shared
 `CompressError` and `Budget`; each codec lives in its own module (above) with its own vendored C and licence.
 
 ### Two levels
@@ -760,22 +968,27 @@ the loop, so they compose anywhere an `EmStream` does. The core `emile-compress`
 operationally, so it carries a `Nothing` channel; `decompress` carries `CompressError`.
 
 ```scala
+import boilerplate.stream.EffStream
 import emile.*
 import emile.compress.*
 import emile.compress.zlib.*
 
-val gzipped: EmStream[Nothing, Byte] =
+val gzipped: EffStream[Nothing, Byte] =
   source.through(Deflate.compress(DeflateParams(Framing.Gzip)))
 
-val restored: EmStream[CompressError, Byte] =
+val restored: EffStream[CompressError, Byte] =
   gzipped.through(Inflate.decompress(InflateParams(Framing.Gzip, Budget.bytes(64L * 1024 * 1024))))
 ```
 
 Brotli and zstd expose the same shape as `Encoder.compress` / `Decoder.decompress` in their own packages.
 
-**Level 2 - sessions** are `Resource`-managed incremental contexts over the C state objects, for bespoke framing. They
-take a `Slice` in and return the output as a `Chunk`, with an explicit `flush` and `reset`. This is the substrate for
-RFC 7692 WebSocket permessage-deflate: raw DEFLATE, a byte-boundary flush, and a per-message window reset.
+**Level 2 - sessions** are `Resource`-managed incremental contexts over the C state objects, for bespoke framing.
+Every session takes a `Slice` into `update` and returns the output as a `Chunk`; beyond that each offers what its
+codec really supports, so read the session you are using rather than assuming the set. `Deflate` and zstd's `Encoder`
+carry the full `flush` / `finish` / `reset`; brotli's `Encoder` has no window reset; a decoding session has no `flush`
+(there is nothing to push out) and resets only where the codec allows it. The full set is what RFC 7692 WebSocket
+permessage-deflate needs, which is why `Deflate` / `Inflate` carry it: raw DEFLATE, a byte-boundary flush, and a
+per-message window reset.
 
 ```scala
 Deflate.session(DeflateParams(Framing.raw(15))).use: session =>
@@ -825,13 +1038,35 @@ install:
 ```scala
 import snx.sbt.SNXImports.*
 
-SNX.libraries += NativeLibrary(
+SNX.libraries += NativeLibrary.inherited(
   "z-ng",
   Vendored
     .git("https://github.com/zlib-ng/zlib-ng.git", "2.3.3")
-    .cmake(Seq.empty, { case _ => Seq("-DZLIB_COMPAT=OFF", "-DZLIB_ENABLE_TESTS=OFF", "-DZLIBNG_ENABLE_TESTS=OFF", "-DWITH_GTEST=OFF") })
+    .cmake()
+    .configure { case _ => Seq("-DZLIB_COMPAT=OFF", "-DZLIB_ENABLE_TESTS=OFF", "-DZLIBNG_ENABLE_TESTS=OFF", "-DWITH_GTEST=OFF") }
+)
+
+SNX.libraries += NativeLibrary.inherited(
+  "brotli",
+  Vendored
+    .git("https://github.com/google/brotli.git", "v1.2.1")
+    .cmake("brotlienc", "brotlidec", "brotlicommon")
+    .configure { case _ => Seq("-DBROTLI_DISABLE_TESTS=ON", "-DBROTLI_BUILD_TOOLS=OFF") }
+)
+
+SNX.libraries += NativeLibrary.inherited(
+  "zstd",
+  Vendored
+    .git("https://github.com/facebook/zstd.git", "v1.5.7")
+    .cmake("libzstd_static")
+    .directory("build/cmake")
+    .configure { case _ =>
+      Seq("-DZSTD_BUILD_SHARED=OFF", "-DZSTD_BUILD_PROGRAMS=OFF", "-DZSTD_BUILD_TESTS=OFF", "-DZSTD_MULTITHREAD_SUPPORT=OFF")
+    }
 )
 ```
+
+Each line is needed only for a codec module your build depends on: `inherited` refuses a name no dependency requires.
 
 Vendoring the C means the codec's own licence (Zlib, MIT, or BSD-3-Clause) applies to your binary alongside emile's
 Apache-2.0. With the **official sbt-scala-native plugin**, build the archive yourself and add it to `nativeConfig`.
@@ -850,7 +1085,7 @@ server.acceptFs2: fs2.Stream[IO, fs2.io.net.Socket[IO]]              // accept s
 ```
 
 The adapters cover per-connection interop with the fs2 ecosystem (byte-level codecs, framing, and similar per-socket
-tooling). They project emile's typed-error channel onto `IO`'s `Throwable` channel via `EffIO.absolve` - lossless, since
+tooling). They project emile's typed-error channel onto `IO`'s `Throwable` channel via `Eff.absolve` - lossless, since
 `EmileError <: Exception`.
 
 emile-fs2 deliberately does not implement `fs2.io.net.Network[IO]`. `Network[F]` is sealed in fs2; the principled path
@@ -860,14 +1095,22 @@ Code that takes `Network[F]` as a constraint cannot be backed by emile through a
 
 ## Linking emile in your project
 
-emile's `@extern` libuv bindings carry no `@link`, so the `-luv` linker option is supplied by the build. If you build
-with **sbt-snx**, emile's published descriptor declares it and the option is folded into your link automatically - no
-configuration needed. With the **official sbt-scala-native plugin**, add it to your own `nativeConfig` at `nativeLink`
-time:
+emile publishes per-target: what a build actually links differs by OS and architecture, so each target's compiled NIR
+is a separate artefact under an `<os>-<arch>` classifier, and the bare coordinate carries a manifest-only placeholder.
+With **sbt-snx**, name the classifier and the right artefact resolves for the target being built:
 
 ```scala
 // build.sbt
-libraryDependencies += "africa.shuwari" %% "emile" % "<version>"
+SNX.dependencies += "africa.shuwari" %% "emile" % "<version>" % NativeClassifier
+```
+
+emile's `@extern` libuv bindings carry no `@link`, so the `-luv` linker option is supplied by the build. sbt-snx reads
+it from emile's published descriptor and folds it into your link with no configuration. With the **official
+sbt-scala-native plugin**, resolve the classified artefact and supply the option yourself:
+
+```scala
+// build.sbt
+libraryDependencies += "africa.shuwari" %% "emile" % "<version>" classifier "linux-x86_64"
 
 import scala.scalanative.build.NativeConfig
 nativeConfig := nativeConfig.value.withLinkingOptions(
@@ -882,18 +1125,20 @@ For building emile itself from source, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ### libuv version
 
-emile needs **libuv >= 1.51** at runtime (dynamic) or build time (static) - the version RHEL 10, Ubuntu 26.04, and
-Alpine 3.23 ship, along with Fedora and Alpine edge. Install the runtime package to run, or the `-dev` / `-devel`
-package to link (`apt install libuv1-dev`, `dnf install libuv-devel`, `apk add libuv-dev`).
+emile needs **libuv >= 1.51**, and its DEVELOPMENT package at build time even for a dynamic link: emile ships a small
+amount of C - the error-code accessors, the signal-number shim, and the Inbox ring - which the Scala Native toolchain
+compiles at YOUR link, and that C includes `<uv.h>`. Install `libuv1-dev` (Debian, Ubuntu), `libuv-devel` (Fedora,
+RHEL), or `libuv-dev` (Alpine). Where the headers sit outside the compiler's default search path, add the directory to
+`SNX.includeDirs`.
+
+RHEL 10, Ubuntu 26.04, and Alpine 3.23 ship a new-enough libuv, as do Fedora and Alpine edge.
 
 ## Caveats
 
-### musl support is best-effort
+### musl on aarch64 is not yet verified
 
-emile's musl support is best-effort, pending upstream Scala Native runtime support for musl/Alpine that is still
-landing ([scala-native#4934](https://github.com/scala-native/scala-native/pull/4934)); treat a musl target as
-experimental until a Scala Native release carrying that work ships. Fully-static (`-static`) musl builds are the most
-affected - prefer dynamic linking on musl today. glibc targets are unaffected.
+emile's tests pass on musl x86_64, dynamically and fully statically (`-static`) linked. They have not yet passed on musl
+aarch64; treat that target as unverified.
 
 ### `connect(host, port)` is serial
 
@@ -903,12 +1148,28 @@ not Happy Eyeballs / parallel racing. For a different strategy, resolve with `DN
 
 ## Platform Dependencies
 
-| Component    | Required version                |
-|--------------|---------------------------------|
-| Scala        | **3.8.x**                       |
-| Scala Native | **0.5.12+**                     |
-| libuv        | **>= 1.51**                     |
-| Platform     | Linux (glibc or musl)           |
+| Component    | Required version                     |
+|--------------|--------------------------------------|
+| Scala        | **3.9.x**                            |
+| Scala Native | **0.5.13+**                          |
+| libuv        | **>= 1.51**, headers at build time   |
+| Platform     | Linux (glibc or musl)                |
+
+### What is Linux-resident today
+
+emile is one library with one coordinate, but a capability the platform does not have is absent from its API rather
+than present and failing: it does not exist to be named, so a build that reaches for it does not compile. Linux is the
+only published target today, so the whole surface is available; a later platform is added by declaring its own arm,
+never by narrowing what is here.
+
+The members that live on this platform rather than in the shared core are: the batched raw-fd `UDP.channel` and its
+`ChannelConfig`; `TCP.bindPerWorker` and `ServerPool`; `TCP.adopt` and `IPC.adopt`; `LoopConfig`'s option set;
+`IPCAddress`'s cases - `Path`, `Abstract`, `Autobind`, and `Unnamed` - `IPCOptions`, and `StalePolicy`;
+`IPCServer.chmod` and `IPCServer.reclaimed`; `PeerIdentity`, `Uid`, `Gid`, `Permissions`, and `RWX`; the POSIX
+mode-bits and ownership family on `FS` and `OpenFile`, and `FileStatus.permissions` that reads it back;
+`FileAccess`, `CopyOptions`, and `ReflinkMode`; the signal constants,
+`ExitStatus`, `OnExit`, `Process.signal`, `Detached.signal`, and `ProcessConfig.credentials`; `PairKind`, which fixes
+what kind `Socket.pair`'s ends really are; `FDPoll.watch` and `FDPoll.adopt`; and `Systemd`.
 
 ## Licence
 

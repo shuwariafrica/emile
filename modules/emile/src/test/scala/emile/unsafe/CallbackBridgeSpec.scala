@@ -21,14 +21,14 @@ import scala.scalanative.unsigned.*
 
 import emile.LoopConfig
 
-// Covers [[CallbackBridge]]: a holder stored in a libuv handle's data slot round-trips through
+// Covers `CallbackBridge`: a holder stored in a libuv handle's data slot round-trips through
 // `load`, a later `store` overwrites it, and the per-poller anchor map keeps the holder
 // GC-reachable (verified indirectly by the `clear` removing the entry).
 final class CallbackBridgeSpec extends munit.FunSuite:
 
   // A handle-sized zeroed buffer; uv_handle_set_data / uv_handle_get_data touch only the data slot.
   private def withPollerAndHandle[A](body: (LibUVPoller, Ptr[Byte]) => A): A =
-    val poller = new LibUVPoller(LoopConfig.default)
+    val poller = new LibUVPoller(LoopConfig.default, _ => true)
     val handle = stdlib.calloc(1.toCSize, LibUV.uv_handle_size(LibUV.UV_ASYNC))
     try body(poller, handle)
     finally

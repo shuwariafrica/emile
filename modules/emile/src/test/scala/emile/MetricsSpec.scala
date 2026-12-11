@@ -17,7 +17,7 @@ package emile
 
 import scala.concurrent.duration.*
 
-import boilerplate.effect.EffIO
+import boilerplate.effect.Eff
 import cats.effect.IO
 import cats.effect.unsafe.metrics.PollerMetrics
 import fs2.Chunk
@@ -26,7 +26,7 @@ import com.comcast.ip4s.Ipv4Address
 import com.comcast.ip4s.Port
 import com.comcast.ip4s.SocketAddress
 
-// Guards that a [[LibUVPoller]]'s I/O operations reach cats-effect's `PollerMetrics`, so emile I/O
+// Guards that a `LibUVPoller`'s I/O operations reach cats-effect's `PollerMetrics`, so emile I/O
 // is visible in `IORuntimeMetrics` rather than reading as all-zero.
 final class MetricsSpec extends EmileSuite:
 
@@ -49,7 +49,7 @@ final class MetricsSpec extends EmileSuite:
       writeBefore <- total(_.totalWriteOperationsSucceededCount())
       connectBefore <- total(_.totalConnectOperationsSucceededCount())
       acceptBefore <- total(_.totalAcceptOperationsSucceededCount())
-      _ <- TCP.bind(anyLoopback).widen[EmileError].use(server => EffIO.liftF(echoRoundTrip(server, payload))).absolve
+      _ <- TCP.bind(anyLoopback).use(server => echoRoundTrip(server, payload)).absolve
       readAfter <- total(_.totalReadOperationsSucceededCount())
       writeAfter <- total(_.totalWriteOperationsSucceededCount())
       connectAfter <- total(_.totalConnectOperationsSucceededCount())
@@ -72,7 +72,7 @@ final class MetricsSpec extends EmileSuite:
               .read(payload.size)
               .flatMap:
                 case Some(chunk) => socket.write(chunk)
-                case None => EffIO.succeed(())
+                case None => Eff.succeed(())
           )
         )
         .head
@@ -83,15 +83,12 @@ final class MetricsSpec extends EmileSuite:
     val cliWork: IO[Unit] =
       TCP
         .connect(server.address)
-        .widen[EmileError]
         .use(socket =>
-          EffIO.liftF(
-            for
-              _ <- socket.write(payload).absolve
-              echo <- socket.read(payload.size).absolve
-              _ <- IO(assertEquals(echo.fold(List.empty[Byte])(_.toList), payload.toList))
-            yield ()
-          )
+          for
+            _ <- socket.write(payload).absolve
+            echo <- socket.read(payload.size).absolve
+            _ <- IO(assertEquals(echo.fold(List.empty[Byte])(_.toList), payload.toList))
+          yield ()
         )
         .absolve
 

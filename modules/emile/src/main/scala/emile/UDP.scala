@@ -24,9 +24,10 @@ import scala.scalanative.unsafe.*
 import scala.scalanative.unsigned.*
 
 import boilerplate.Slice
-import boilerplate.effect.EffIO
+import boilerplate.effect.Eff
+import boilerplate.effect.EffResource
+import boilerplate.stream.EffStream
 import cats.effect.IO
-import cats.effect.Resource
 import cats.effect.std.unsafe.BoundedQueue
 import fs2.Chunk
 import fs2.Stream
@@ -63,41 +64,28 @@ final private class UDPSocketState(
 /** A bound UDP socket - the portable datagram baseline over libuv's `uv_udp_t`, acquired through
   * [[UDP$ UDP]].bind. Receive, send, connect, and multicast operations are on
   * [[UDPSocket$ UDPSocket]]. For the ECN / PKTINFO / GSO / GRO / PMTUD surface a QUIC-class
-  * transport needs, use [[UDPChannel]] instead.
+  * transport needs, use the batched datagram channel where the platform has one.
   */
 opaque type UDPSocket = UDPSocketState
 
-/** Bind entry points for the portable [[UDPSocket]] baseline and the Linux batched [[UDPChannel]] -
-  * the one companion over both UDP surfaces. Each operation runs on the worker that acquires the
-  * resource; the result carries that worker's loop.
+/** Bind entry points for the portable [[UDPSocket]] baseline and, where the platform has one, its
+  * batched datagram channel - the one companion over both UDP surfaces. Each operation runs on the
+  * worker that acquires the resource; the result carries that worker's loop.
   */
 object UDP:
 
+  export UDPPlatform.*
+
   /** Bind a UDP socket on `address` with the default [[UDPOptions]]. */
-  def bind(address: SocketAddress[IpAddress]): EmResource[EmileError.Bind, UDPSocket] =
+  def bind(address: SocketAddress[IpAddress]): EffResource[EmileError.Bind, UDPSocket] =
     bind(address, UDPOptions.default)
 
   /** Bind a UDP socket on `address` with `options`. Binding completes during acquire, so every
     * failure - including the `ENOTSUP` a platform without `SO_REUSEPORT` returns for
     * [[UDPOptions.reusePort]] - surfaces here rather than later on the receive stream.
     */
-  def bind(address: SocketAddress[IpAddress], options: UDPOptions): EmResource[EmileError.Bind, UDPSocket] =
-    Resource.make[EffIO.Of[EmileError.Bind], UDPSocket](UDPSocket.bindAcquire(address, options))(socket =>
-      EffIO.liftF(UDPSocket.release(socket))
-    )
-
-  /** Bind a Linux batched raw-fd [[UDPChannel]] on `address` with the default [[ChannelConfig]]. */
-  def channel(address: SocketAddress[IpAddress]): EmResource[EmileError.Bind, UDPChannel] =
-    channel(address, ChannelConfig.default)
-
-  /** Bind a Linux batched raw-fd [[UDPChannel]] on `address` with `config` - the QUIC-class
-    * substrate with per-packet ECN, PKTINFO, GSO / GRO, and PMTUD control. The socket, its options,
-    * and the capability probe all complete during acquire.
-    */
-  def channel(address: SocketAddress[IpAddress], config: ChannelConfig): EmResource[EmileError.Bind, UDPChannel] =
-    UDPChannel.bind(address, config)
-
-end UDP
+  def bind(address: SocketAddress[IpAddress], options: UDPOptions): EffResource[EmileError.Bind, UDPSocket] =
+    EffResource.make[EmileError.Bind, UDPSocket](UDPSocket.bindAcquire(address, options))(socket => UDPSocket.release(socket))
 
 /** Receive, send, connection, and multicast operations for [[UDPSocket]], plus its equality,
   * factory, and reclamation. The receive modes ([[receive]], [[consume]]) share one per-socket
@@ -109,7 +97,7 @@ end UDP
   */
 object UDPSocket:
 
-  given CanEqual[UDPSocket, UDPSocket] = CanEqual.derived
+  given canEqual: CanEqual[UDPSocket, UDPSocket] = CanEqual.derived
 
   extension (socket: UDPSocket)
 
@@ -122,7 +110,7 @@ object UDPSocket:
       * consumer falls behind, libuv is paused and the kernel drops further datagrams (UDP has no
       * flow control), rather than buffering without bound; it resumes when the consumer pulls.
       */
-    def receive: EmStream[EmileError.IO, Datagram] = receiveStream(socket)
+    def receive: EffStream[EmileError.IO, Datagram] = receiveStream(socket)
 
     /** Receives continuously, running `f` inline on the owning loop thread with the peer address
       * and a borrowed [[boilerplate.Slice Slice]] over each datagram - the zero-copy counterpart to
@@ -132,21 +120,21 @@ object UDPSocket:
       * stops the receive early.
       */
     @targetName("ext_consume")
-    inline def consume[E <: Throwable](f: (SocketAddress[IpAddress], Slice) => Either[E, Unit]): EmIO[EmileError.IO | E, Unit] =
+    inline def consume[E <: Throwable](f: (SocketAddress[IpAddress], Slice) => Either[E, Unit]): Eff[EmileError.IO | E, Unit] =
       consumeAll(socket, f)
 
     /** Send `payload` to `to`. The buffer is held reachable across the in-flight send; a datagram
       * never partially completes. On a connected socket use the no-address [[send]].
       */
     @targetName("ext_sendTo")
-    inline def send(payload: Slice, to: SocketAddress[IpAddress]): EmIO[EmileError.IO, Unit] =
+    inline def send(payload: Slice, to: SocketAddress[IpAddress]): Eff[EmileError.IO, Unit] =
       sendDatagram(socket, payload, to)
 
     /** Send `payload` to the connected peer - the connected-socket form of [[send]]. Fails with the
       * typed `ENOTCONN` if the socket is not connected.
       */
     @targetName("ext_send")
-    inline def send(payload: Slice): EmIO[EmileError.IO, Unit] =
+    inline def send(payload: Slice): Eff[EmileError.IO, Unit] =
       sendConnected(socket, payload)
 
     /** Best-effort synchronous send of `payload` to `to` on the owning loop thread, with no
@@ -155,14 +143,14 @@ object UDPSocket:
       * retry.
       */
     @targetName("ext_trySendTo")
-    inline def trySend(payload: Slice, to: SocketAddress[IpAddress]): EmIO[EmileError.IO, Boolean] =
+    inline def trySend(payload: Slice, to: SocketAddress[IpAddress]): Eff[EmileError.IO, Boolean] =
       trySendDatagram(socket, payload, to)
 
     /** Best-effort synchronous send of `payload` to the connected peer - the connected-socket form
       * of [[trySend]].
       */
     @targetName("ext_trySend")
-    inline def trySend(payload: Slice): EmIO[EmileError.IO, Boolean] =
+    inline def trySend(payload: Slice): Eff[EmileError.IO, Boolean] =
       trySendConnected(socket, payload)
 
     /** Best-effort synchronous send of a whole batch through one `sendmmsg`, returning the number
@@ -172,60 +160,60 @@ object UDPSocket:
       * typed.
       */
     @targetName("ext_trySendBatch")
-    inline def trySend(datagrams: Seq[(Slice, SocketAddress[IpAddress])]): EmIO[EmileError.IO, Int] =
+    inline def trySend(datagrams: Seq[(Slice, SocketAddress[IpAddress])]): Eff[EmileError.IO, Int] =
       trySendBatch(socket, datagrams)
 
     /** Connect the socket to `peer`, so the address-free [[send]] / [[trySend]] reach it and only
       * its datagrams are received. Fails with the typed `EISCONN` if already connected.
       */
-    def connect(peer: SocketAddress[IpAddress]): EmIO[EmileError.IO, Unit] =
+    def connect(peer: SocketAddress[IpAddress]): Eff[EmileError.IO, Unit] =
       connectPeer(socket, peer)
 
     /** Remove the socket's connection, returning it to unconnected send / receive. Fails with the
       * typed `ENOTCONN` if it is not connected.
       */
-    def disconnect: EmIO[EmileError.IO, Unit] = disconnectPeer(socket)
+    def disconnect: Eff[EmileError.IO, Unit] = disconnectPeer(socket)
 
     /** The connected peer's address. Fails with the typed `ENOTCONN` if the socket is not
       * connected.
       */
-    def peerAddress: EmIO[EmileError.IO, SocketAddress[IpAddress]] = peerAddressOf(socket)
+    def peerAddress: Eff[EmileError.IO, SocketAddress[IpAddress]] = peerAddressOf(socket)
 
     /** Join the multicast `group` on `interface` (the local interface address; `None` lets the
       * kernel choose). Datagrams sent to the group then reach this socket.
       */
-    def join(group: IpAddress, interface: Option[IpAddress]): EmIO[EmileError.IO, Unit] =
+    def join(group: IpAddress, interface: Option[IpAddress]): Eff[EmileError.IO, Unit] =
       membership(socket, group, interface, LibUV.UV_JOIN_GROUP)
 
     /** Leave the multicast `group` on `interface` - the reverse of [[join]]. */
-    def leave(group: IpAddress, interface: Option[IpAddress]): EmIO[EmileError.IO, Unit] =
+    def leave(group: IpAddress, interface: Option[IpAddress]): Eff[EmileError.IO, Unit] =
       membership(socket, group, interface, LibUV.UV_LEAVE_GROUP)
 
     /** Join the multicast `group` on `interface`, accepting only datagrams from `source`
       * (source-specific multicast). Fails with the typed `ENOTSUP` on a platform whose libuv
       * compiled source-specific membership out.
       */
-    def joinSource(group: IpAddress, source: IpAddress, interface: Option[IpAddress]): EmIO[EmileError.IO, Unit] =
+    def joinSource(group: IpAddress, source: IpAddress, interface: Option[IpAddress]): Eff[EmileError.IO, Unit] =
       sourceMembership(socket, group, source, interface, LibUV.UV_JOIN_GROUP)
 
     /** Whether this socket's own multicast sends loop back to local members. */
-    def setMulticastLoop(on: Boolean): EmIO[EmileError.IO, Unit] =
+    def setMulticastLoop(on: Boolean): Eff[EmileError.IO, Unit] =
       optionCall(socket)(handle => LibUV.uv_udp_set_multicast_loop(handle, if on then 1 else 0))
 
     /** The TTL (1 to 255) on this socket's outgoing multicast datagrams. */
-    def setMulticastTtl(ttl: Int): EmIO[EmileError.IO, Unit] =
+    def setMulticastTtl(ttl: Int): Eff[EmileError.IO, Unit] =
       ttlCall(socket, ttl)(handle => LibUV.uv_udp_set_multicast_ttl(handle, ttl))
 
     /** The local `interface` address for this socket's outgoing multicast datagrams. */
-    def setMulticastInterface(interface: IpAddress): EmIO[EmileError.IO, Unit] =
+    def setMulticastInterface(interface: IpAddress): Eff[EmileError.IO, Unit] =
       addressCall(socket, interface)(LibUV.uv_udp_set_multicast_interface)
 
     /** Whether this socket may send to the broadcast address. */
-    def setBroadcast(on: Boolean): EmIO[EmileError.IO, Unit] =
+    def setBroadcast(on: Boolean): Eff[EmileError.IO, Unit] =
       optionCall(socket)(handle => LibUV.uv_udp_set_broadcast(handle, if on then 1 else 0))
 
     /** The TTL (1 to 255) on this socket's outgoing unicast datagrams. */
-    def setTtl(ttl: Int): EmIO[EmileError.IO, Unit] =
+    def setTtl(ttl: Int): Eff[EmileError.IO, Unit] =
       ttlCall(socket, ttl)(handle => LibUV.uv_udp_set_ttl(handle, ttl))
 
   end extension
@@ -241,8 +229,8 @@ object UDPSocket:
   // recvmmsg batch that arrives while the queue is full.
   private inline val ReceiveQueueCapacity = 64
 
-  private[emile] def bindAcquire(address: SocketAddress[IpAddress], options: UDPOptions): EmIO[EmileError.Bind, UDPSocket] =
-    EffIO.attempt(
+  private[emile] def bindAcquire(address: SocketAddress[IpAddress], options: UDPOptions): Eff[EmileError.Bind, UDPSocket] =
+    Eff.attempt(
       for
         poller <- LibUVPollingSystem.currentPoller
         result <- Routing.onOwner(poller)(bindInstall(poller, address, options))
@@ -251,13 +239,15 @@ object UDPSocket:
       EmileError.Bind.Unexpected(_)
     )
 
-  /** The shared reclamation: stop any in-flight receive, reclaim the handle, then free the receive
-    * buffer.
-    */
+  // The shared reclamation: stop any in-flight receive, reclaim the handle, then free the receive buffer.
   private[emile] def release(socket: UDPSocket): IO[Unit] =
-    Routing
-      .onOwner(poller(socket))(LiveHandle.tryUse(socket.live, ())(handle => stopReceive(socket, handle)))
-      .flatMap(_ => LiveHandle.closeOnOwner(socket.live))
+    LiveHandle
+      .closeOnOwner(socket.live) { handle =>
+        // The armed receive is ended before its slot is cleared: a released socket signals nothing,
+        // so a consuming effect or a stream left waiting here would wait for good.
+        if socket.receiving then CallbackBridge.load[UDPReceiver](handle).terminate(EmileError.IO.AlreadyClosed)
+        stopReceive(socket, handle)
+      }
       .flatMap(_ => IO(socket.recvBuffer.free()))
 
   // FFI: handle / req / sockaddr calloc null-checks, receiver var sentinels, uv_close cleanup paths,
@@ -276,7 +266,7 @@ object UDPSocket:
       else LibUV.uv_udp_init(poller.loop, handle)
     if initRc != 0 then
       stdlib.free(handle)
-      Left(BindMapping.fromCode(initRc))
+      Left(BindMapping.fromCode(ErrorCode(initRc)))
     else bindHandle(poller, handle, address, options)
 
   private def bindHandle(
@@ -294,28 +284,30 @@ object UDPSocket:
     stdlib.free(sockaddr)
     if bindRc != 0 then
       LibUV.uv_close(handle, freeHandleCb)
-      Left(BindMapping.fromCode(bindRc))
+      Left(BindMapping.fromCode(ErrorCode(bindRc)))
     else
       localAddressOf(handle) match
         case Left(rc) =>
           LibUV.uv_close(handle, freeHandleCb)
-          Left(if rc == 0 then EmileError.Bind.InvalidAddress("unsupported address family") else BindMapping.fromCode(rc))
+          Left(if rc == 0 then EmileError.Bind.InvalidAddress("unsupported address family") else BindMapping.fromCode(ErrorCode(rc)))
         case Right(local) =>
           val buffer = ResizableBuffer(if options.batchedReceive then BatchedRecvSize else SingleRecvSize)
           Right(new UDPSocketState(LiveHandle(poller, handle), options.batchedReceive, local, buffer))
   end bindHandle
 
   private def bindFlags(options: UDPOptions): CUnsignedInt =
-    var flags = 0
-    if options.reusePort then flags = flags | LibUV.UV_UDP_REUSEPORT
-    if options.ipv6Only then flags = flags | LibUV.UV_UDP_IPV6ONLY
-    flags.toUInt
+    val reuse = if options.reusePort then LibUV.UV_UDP_REUSEPORT else 0
+    val ipv6 = if options.ipv6Only then LibUV.UV_UDP_IPV6ONLY else 0
+    (reuse | ipv6).toUInt
 
   // The alloc / deliver pair a receive mode installs in the handle's data slot; the trampolines below
   // recover it. alloc receives the live handle so it can size the buffer by uv_udp_using_recvmmsg.
   final private case class UDPReceiver(
     alloc: (Ptr[Byte], Ptr[LibUV.Buf]) => Unit,
-    deliver: (Ptr[Byte], CSSize, Ptr[LibUV.Buf], Ptr[Byte]) => Unit
+    deliver: (Ptr[Byte], CSSize, Ptr[LibUV.Buf], Ptr[Byte]) => Unit,
+    // How this receive mode ends when the socket releases under it: the consuming effect's callback
+    // is failed, the stream's queue takes a terminal item. Nothing else will ever wake either.
+    terminate: EmileError.IO => Unit
   )
 
   private val allocCb: LibUV.AllocCB = (handle: Ptr[Byte], _: CSize, bufOut: Ptr[LibUV.Buf]) =>
@@ -333,12 +325,12 @@ object UDPSocket:
 
   // The single-receiver guard wrapping each receive entry, mirroring the socket read guard: the claim
   // is taken on the owner thread and released on every outcome. consume runs on the union channel.
-  private def withReceiving[E <: Throwable, A](state: UDPSocketState)(body: => EmIO[EmileError.IO | E, A]): EmIO[EmileError.IO | E, A] =
-    val acquired: EmIO[EmileError.IO | E, Unit] = acquireReceiving(state)
+  private def withReceiving[E <: Throwable, A](state: UDPSocketState)(body: => Eff[EmileError.IO | E, A]): Eff[EmileError.IO | E, A] =
+    val acquired: Eff[EmileError.IO | E, Unit] = acquireReceiving(state)
     acquired.bracket(_ => body)(_ => releaseReceiving(state))
 
-  private def acquireReceiving(state: UDPSocketState): EmIO[EmileError.IO, Unit] =
-    EffIO.lift(Routing.onOwner(poller(state))(LiveHandle.tryUse(state.live, closedIo)(_ => claimReceiving(state))))
+  private def acquireReceiving(state: UDPSocketState): Eff[EmileError.IO, Unit] =
+    Eff.lift(Routing.onOwner(poller(state))(LiveHandle.tryUse(state.live, closedIo)(_ => claimReceiving(state))))
 
   private def claimReceiving(state: UDPSocketState): Either[EmileError.IO, Unit] =
     if state.receiving then Left(EmileError.IO.ConflictingOperation)
@@ -352,21 +344,21 @@ object UDPSocket:
   private def consumeAll[E <: Throwable](
     state: UDPSocketState,
     f: (SocketAddress[IpAddress], Slice) => Either[E, Unit]
-  ): EmIO[EmileError.IO | E, Unit] =
+  ): Eff[EmileError.IO | E, Unit] =
     withReceiving(state)(consumeArm(state, f))
 
   private def consumeArm[E <: Throwable](
     state: UDPSocketState,
     f: (SocketAddress[IpAddress], Slice) => Either[E, Unit]
-  ): EmIO[EmileError.IO | E, Unit] =
-    EffIO.asyncAttempt[EmileError.IO | E, Unit](EmileError.IO.Unexpected(_)) { cb =>
+  ): Eff[EmileError.IO | E, Unit] =
+    Eff.asyncAttempt[EmileError.IO | E, Unit](EmileError.IO.Unexpected(_)) { cb =>
       Routing.onOwner(poller(state)):
         LiveHandle.tryUse(state.live, closedConsume(cb)): handle =>
           armReceiver(state, handle, consumeReceiver(state, cb, f))
           val rc = LibUV.uv_udp_recv_start(handle, allocCb, recvCb)
           if rc < 0 then
             clearReceiver(state, handle)
-            cb(Left(IOMapping.fromCode(rc)))
+            cb(Left(IOMapping.fromCode(ErrorCode(rc))))
             None
           else stopReceiveFinaliser(state)
     }
@@ -377,12 +369,13 @@ object UDPSocket:
     f: (SocketAddress[IpAddress], Slice) => Either[E, Unit]
   ): UDPReceiver =
     UDPReceiver(
+      terminate = error => cb(Left(error)),
       alloc = datagramAlloc(state),
       deliver = (handle, nread, buf, addr) =>
         val nreadInt = nread.toInt
         if nreadInt < 0 then
           stopReceive(state, handle)
-          cb(Left(IOMapping.fromCode(nreadInt)))
+          cb(Left(IOMapping.fromCode(ErrorCode(nreadInt))))
         // addr == NULL is the drained / recvmmsg-free sentinel: the reused buffer needs no free, so skip.
         else if addr != null then
           SockAddr.read(addr) match
@@ -410,17 +403,17 @@ object UDPSocket:
     var paused: Boolean = false
     var terminated: Boolean = false
 
-  private def receiveStream(state: UDPSocketState): EmStream[EmileError.IO, Datagram] =
-    Stream.resource(receiveResource(state)).flatMap(reads => Stream.repeatEval(receivePull(reads)))
+  private def receiveStream(state: UDPSocketState): EffStream[EmileError.IO, Datagram] =
+    Stream.resource(receiveResource(state).absolve).flatMap(reads => Stream.repeatEval(receivePull(reads)))
 
-  private def receiveResource(state: UDPSocketState): EmResource[EmileError.IO, UDPReadsState] =
-    receivingResource(state).flatMap(_ => Resource.make[EffIO.Of[EmileError.IO], UDPReadsState](receiveAcquire(state))(receiveRelease))
+  private def receiveResource(state: UDPSocketState): EffResource[EmileError.IO, UDPReadsState] =
+    receivingResource(state).flatMap(_ => EffResource.make[EmileError.IO, UDPReadsState](receiveAcquire(state))(receiveRelease))
 
-  private def receivingResource(state: UDPSocketState): EmResource[EmileError.IO, Unit] =
-    Resource.make[EffIO.Of[EmileError.IO], Unit](acquireReceiving(state))(_ => EffIO.liftF(releaseReceiving(state)))
+  private def receivingResource(state: UDPSocketState): EffResource[EmileError.IO, Unit] =
+    EffResource.make[EmileError.IO, Unit](acquireReceiving(state))(_ => releaseReceiving(state))
 
-  private def receiveAcquire(state: UDPSocketState): EmIO[EmileError.IO, UDPReadsState] =
-    EffIO.lift(
+  private def receiveAcquire(state: UDPSocketState): Eff[EmileError.IO, UDPReadsState] =
+    Eff.lift(
       for
         queue <- BoundedQueue[IO, Either[EmileError.IO, Datagram]](ReceiveQueueCapacity)
         reads = new UDPReadsState(state, queue)
@@ -434,20 +427,21 @@ object UDPSocket:
       val rc = LibUV.uv_udp_recv_start(handle, allocCb, recvCb)
       if rc < 0 then
         clearReceiver(reads.state, handle)
-        Left(IOMapping.fromCode(rc))
+        Left(IOMapping.fromCode(ErrorCode(rc)))
       else Right(reads)
 
-  private def receiveRelease(reads: UDPReadsState): EmIO[EmileError.IO, Unit] =
-    EffIO.liftF(Routing.onOwner(poller(reads.state))(LiveHandle.tryUse(reads.state.live, ())(handle => stopReceive(reads.state, handle))))
+  private def receiveRelease(reads: UDPReadsState): IO[Unit] =
+    Routing.onOwner(poller(reads.state))(LiveHandle.tryUse(reads.state.live, ())(handle => stopReceive(reads.state, handle)))
 
   private def receiveReceiver(reads: UDPReadsState): UDPReceiver =
     UDPReceiver(
+      terminate = error => terminateReads(reads, error),
       alloc = datagramAlloc(reads.state),
       deliver = (handle, nread, buf, addr) =>
         val nreadInt = nread.toInt
         if nreadInt < 0 then
           reads.terminated = true
-          offerOrPend(reads, Left(IOMapping.fromCode(nreadInt)))
+          offerOrPend(reads, Left(IOMapping.fromCode(ErrorCode(nreadInt))))
           LibUV.uv_udp_recv_stop(handle): Unit
         else if addr != null then
           SockAddr.read(addr).foreach { peer =>
@@ -463,8 +457,8 @@ object UDPSocket:
       reads.pending.enqueue(item)
       reads.paused = true
 
-  private def receivePull(reads: UDPReadsState): EmIO[EmileError.IO, Datagram] =
-    EffIO.lift(
+  private def receivePull(reads: UDPReadsState): Eff[EmileError.IO, Datagram] =
+    Eff.lift(
       reads.queue.take.flatMap {
         case Right(dg) => Routing.onOwner(poller(reads.state))(receiveResume(reads)).as(Right(dg))
         case left => IO.pure(left)
@@ -478,15 +472,15 @@ object UDPSocket:
       if reads.paused && reads.pending.isEmpty && !reads.terminated then
         reads.paused = false
         val rc = LibUV.uv_udp_recv_start(handle, allocCb, recvCb)
-        if rc < 0 then terminateReads(reads, IOMapping.fromCode(rc))
+        if rc < 0 then terminateReads(reads, IOMapping.fromCode(ErrorCode(rc)))
 
   private def terminateReads(reads: UDPReadsState, err: EmileError.IO): Unit =
     if !reads.terminated then
       reads.terminated = true
       reads.queue.unsafeTryOffer(Left(err)): Unit
 
-  private def sendDatagram(state: UDPSocketState, payload: Slice, to: SocketAddress[IpAddress]): EmIO[EmileError.IO, Unit] =
-    EffIO.attempt(
+  private def sendDatagram(state: UDPSocketState, payload: Slice, to: SocketAddress[IpAddress]): Eff[EmileError.IO, Unit] =
+    Eff.attempt(
       IO.async[Unit] { cb =>
         Routing.onOwner(poller(state)):
           LiveHandle.tryUse(state.live, closedAsync(cb)): handle =>
@@ -498,8 +492,8 @@ object UDPSocket:
       EmileError.IO.Unexpected(_)
     )
 
-  private def sendConnected(state: UDPSocketState, payload: Slice): EmIO[EmileError.IO, Unit] =
-    EffIO.attempt(
+  private def sendConnected(state: UDPSocketState, payload: Slice): Eff[EmileError.IO, Unit] =
+    Eff.attempt(
       IO.async[Unit] { cb =>
         Routing.onOwner(poller(state)):
           LiveHandle.tryUse(state.live, closedAsync(cb)): handle =>
@@ -534,7 +528,7 @@ object UDPSocket:
     if rc < 0 then
       CallbackBridge.releaseReq(poller(state), req)
       stdlib.free(req)
-      cb(Left(IOMapping.fromCode(rc)))
+      cb(Left(IOMapping.fromCode(ErrorCode(rc))))
   end submitSend
 
   private val udpSendCb: LibUV.UDPSendCB = (req: Ptr[Byte], status: CInt) =>
@@ -542,12 +536,12 @@ object UDPSocket:
     CallbackBridge.releaseReq(send.poller, req)
     stdlib.free(req)
     // A local close flushes queued sends with UV_ECANCELED; report it as AlreadyClosed, not a fault.
-    if status == ErrorCode.UV_ECANCELED then send.cb(Left(EmileError.IO.AlreadyClosed))
-    else if status < 0 then send.cb(Left(IOMapping.fromCode(status)))
+    if status == ErrorCode.ECANCELED.value then send.cb(Left(EmileError.IO.AlreadyClosed))
+    else if status < 0 then send.cb(Left(IOMapping.fromCode(ErrorCode(status))))
     else send.cb(Right(()))
 
-  private def trySendDatagram(state: UDPSocketState, payload: Slice, to: SocketAddress[IpAddress]): EmIO[EmileError.IO, Boolean] =
-    EffIO.lift(
+  private def trySendDatagram(state: UDPSocketState, payload: Slice, to: SocketAddress[IpAddress]): Eff[EmileError.IO, Boolean] =
+    Eff.lift(
       Routing.onOwner(poller(state)):
         LiveHandle.tryUse[Either[EmileError.IO, Boolean]](state.live, closedBool): handle =>
           val sockaddr = stackalloc[Byte](SockAddr.storageSize.toCSize)
@@ -555,8 +549,8 @@ object UDPSocket:
           trySendResult(handle, payload, sockaddr)
     )
 
-  private def trySendConnected(state: UDPSocketState, payload: Slice): EmIO[EmileError.IO, Boolean] =
-    EffIO.lift(
+  private def trySendConnected(state: UDPSocketState, payload: Slice): Eff[EmileError.IO, Boolean] =
+    Eff.lift(
       Routing.onOwner(poller(state)):
         LiveHandle.tryUse[Either[EmileError.IO, Boolean]](state.live, closedBool)(handle => trySendResult(handle, payload, nullPtr[Byte]))
     )
@@ -568,13 +562,13 @@ object UDPSocket:
     val rc = LibUV.uv_udp_try_send(handle, bufs, 1.toUInt, sockaddr)
     // rc >= 0 is the byte count accepted; UV_EAGAIN is a full buffer or a still-pending async send.
     if rc >= 0 then Right(true)
-    else if rc == ErrorCode.UV_EAGAIN then Right(false)
-    else Left(IOMapping.fromCode(rc))
+    else if rc == ErrorCode.EAGAIN.value then Right(false)
+    else Left(IOMapping.fromCode(ErrorCode(rc)))
 
-  private def trySendBatch(state: UDPSocketState, datagrams: Seq[(Slice, SocketAddress[IpAddress])]): EmIO[EmileError.IO, Int] =
-    if datagrams.isEmpty then EffIO.succeed(0)
+  private def trySendBatch(state: UDPSocketState, datagrams: Seq[(Slice, SocketAddress[IpAddress])]): Eff[EmileError.IO, Int] =
+    if datagrams.isEmpty then Eff.succeed(0)
     else
-      EffIO.lift(
+      Eff.lift(
         Routing.onOwner(poller(state)):
           // The handle is bound by construction, so uv_udp_try_send2's fd != -1 precondition holds -
           // the uniform pre-flight over the O3 divergence with uv_udp_try_send.
@@ -617,12 +611,12 @@ object UDPSocket:
     stdlib.free(addrPtrs)
     // rc is the count sent; a whole-batch EAGAIN is 0 sent; a negative is a first-datagram failure.
     if rc >= 0 then Right(rc)
-    else if rc == ErrorCode.UV_EAGAIN then Right(0)
-    else Left(IOMapping.fromCode(rc))
+    else if rc == ErrorCode.EAGAIN.value then Right(0)
+    else Left(IOMapping.fromCode(ErrorCode(rc)))
   end trySend2
 
-  private def connectPeer(state: UDPSocketState, peer: SocketAddress[IpAddress]): EmIO[EmileError.IO, Unit] =
-    EffIO.lift(
+  private def connectPeer(state: UDPSocketState, peer: SocketAddress[IpAddress]): Eff[EmileError.IO, Unit] =
+    Eff.lift(
       Routing.onOwner(poller(state)):
         LiveHandle.tryUse(state.live, closedIo): handle =>
           val sockaddr = stackalloc[Byte](SockAddr.storageSize.toCSize)
@@ -630,20 +624,20 @@ object UDPSocket:
           resultOf(LibUV.uv_udp_connect(handle, sockaddr))
     )
 
-  private def disconnectPeer(state: UDPSocketState): EmIO[EmileError.IO, Unit] =
-    EffIO.lift(
+  private def disconnectPeer(state: UDPSocketState): Eff[EmileError.IO, Unit] =
+    Eff.lift(
       Routing.onOwner(poller(state))(LiveHandle.tryUse(state.live, closedIo)(handle => resultOf(LibUV.uv_udp_connect(handle, nullPtr[Byte]))))
     )
 
-  private def peerAddressOf(state: UDPSocketState): EmIO[EmileError.IO, SocketAddress[IpAddress]] =
-    EffIO.lift(Routing.onOwner(poller(state))(LiveHandle.tryUse(state.live, closedPeer)(readPeer)))
+  private def peerAddressOf(state: UDPSocketState): Eff[EmileError.IO, SocketAddress[IpAddress]] =
+    Eff.lift(Routing.onOwner(poller(state))(LiveHandle.tryUse(state.live, closedPeer)(readPeer)))
 
   private def readPeer(handle: Ptr[Byte]): Either[EmileError.IO, SocketAddress[IpAddress]] =
     val storage = stackalloc[Byte](SockAddr.storageSize.toCSize)
     val nameLen = stackalloc[CInt]()
     !nameLen = SockAddr.storageSize
     val rc = LibUV.uv_udp_getpeername(handle, storage, nameLen)
-    if rc != 0 then Left(IOMapping.fromCode(rc))
+    if rc != 0 then Left(IOMapping.fromCode(ErrorCode(rc)))
     else SockAddr.read(storage).toRight(EmileError.IO.Unexpected(new IllegalStateException("emile: unsupported UDP address family")))
 
   private def membership(
@@ -651,8 +645,8 @@ object UDPSocket:
     group: IpAddress,
     interface: Option[IpAddress],
     action: Int
-  ): EmIO[EmileError.IO, Unit] =
-    EffIO.lift(
+  ): Eff[EmileError.IO, Unit] =
+    Eff.lift(
       Routing.onOwner(poller(state)):
         LiveHandle.tryUse(state.live, closedIo): handle =>
           Zone:
@@ -665,8 +659,8 @@ object UDPSocket:
     source: IpAddress,
     interface: Option[IpAddress],
     action: Int
-  ): EmIO[EmileError.IO, Unit] =
-    EffIO.lift(
+  ): Eff[EmileError.IO, Unit] =
+    Eff.lift(
       Routing.onOwner(poller(state)):
         LiveHandle.tryUse(state.live, closedIo): handle =>
           Zone:
@@ -681,17 +675,17 @@ object UDPSocket:
             )
     )
 
-  private def addressCall(state: UDPSocketState, address: IpAddress)(call: (Ptr[Byte], CString) => CInt): EmIO[EmileError.IO, Unit] =
-    EffIO.lift(
+  private def addressCall(state: UDPSocketState, address: IpAddress)(call: (Ptr[Byte], CString) => CInt): Eff[EmileError.IO, Unit] =
+    Eff.lift(
       Routing.onOwner(poller(state)):
         LiveHandle.tryUse(state.live, closedIo)(handle => Zone(resultOf(call(handle, toCString(address.toString)))))
     )
 
-  private def optionCall(state: UDPSocketState)(call: Ptr[Byte] => CInt): EmIO[EmileError.IO, Unit] =
-    EffIO.lift(Routing.onOwner(poller(state))(LiveHandle.tryUse(state.live, closedIo)(handle => resultOf(call(handle)))))
+  private def optionCall(state: UDPSocketState)(call: Ptr[Byte] => CInt): Eff[EmileError.IO, Unit] =
+    Eff.lift(Routing.onOwner(poller(state))(LiveHandle.tryUse(state.live, closedIo)(handle => resultOf(call(handle)))))
 
-  private def ttlCall(state: UDPSocketState, ttl: Int)(call: Ptr[Byte] => CInt): EmIO[EmileError.IO, Unit] =
-    if ttl < 1 || ttl > 255 then EffIO.fail(EmileError.IO.InvalidArgument(s"TTL must be between 1 and 255, was $ttl"))
+  private def ttlCall(state: UDPSocketState, ttl: Int)(call: Ptr[Byte] => CInt): Eff[EmileError.IO, Unit] =
+    if ttl < 1 || ttl > 255 then Eff.fail(EmileError.IO.InvalidArgument(s"TTL must be between 1 and 255, was $ttl"))
     else optionCall(state)(call)
 
   // An interface address as a C string, or NULL for the kernel-chosen interface. Called inside a Zone.
@@ -699,7 +693,7 @@ object UDPSocket:
     interface.fold(nullPtr[CChar])(a => toCString(a.toString))
 
   private def resultOf(rc: Int): Either[EmileError.IO, Unit] =
-    if rc < 0 then Left(IOMapping.fromCode(rc)) else Right(())
+    if rc < 0 then Left(IOMapping.fromCode(ErrorCode(rc))) else Right(())
 
   private[emile] def localAddressOf(handle: Ptr[Byte]): Either[Int, SocketAddress[IpAddress]] =
     val storage = stackalloc[Byte](SockAddr.storageSize.toCSize)

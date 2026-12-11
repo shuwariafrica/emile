@@ -24,12 +24,12 @@ import scala.scalanative.unsafe.Zone
 import scala.scalanative.unsafe.toCString
 import scala.scalanative.unsigned.*
 
-import boilerplate.effect.EffIO
+import boilerplate.effect.Eff
 import cats.effect.IO
 import cats.effect.Resource
 import fs2.Chunk
 
-// Covers [[OpenFile]]: size, single reads to end of file, and the whole-file `reads` stream.
+// Covers `OpenFile`: size, single reads to end of file, and the whole-file `reads` stream.
 final class OpenFileSpec extends EmileSuite:
 
   test("size reports the file's byte count") {
@@ -40,7 +40,7 @@ final class OpenFileSpec extends EmileSuite:
 
   test("open of a missing path fails with a typed IO error") {
     val missingPath = Path.of(s"/tmp/emile-test-missing-${System.nanoTime}")
-    OpenFile.open(missingPath).use(_.size).either.map {
+    OpenFile.open(missingPath).use(_.size).either.absolve.map {
       case Left(_: EmileError.IO) => ()
       case other => fail(s"expected EmileError.IO, got: $other")
     }
@@ -52,14 +52,12 @@ final class OpenFileSpec extends EmileSuite:
       OpenFile
         .open(path)
         .use(file =>
-          EffIO.liftF(
-            for
-              first <- file.read(4096).absolve
-              second <- file.read(4096).absolve
-              _ <- IO(assertEquals(first.fold(List.empty[Byte])(_.toList), content.toList))
-              _ <- IO(assert(second.isEmpty))
-            yield ()
-          )
+          for
+            first <- file.read(4096).absolve
+            second <- file.read(4096).absolve
+            _ <- IO(assertEquals(first.fold(List.empty[Byte])(_.toList), content.toList))
+            _ <- IO(assert(second.isEmpty))
+          yield ()
         )
         .absolve
   }
@@ -70,12 +68,10 @@ final class OpenFileSpec extends EmileSuite:
       OpenFile
         .open(path)
         .use(file =>
-          EffIO.liftF(
-            for
-              read <- file.reads.compile.to(Chunk).absolve
-              _ <- IO(assertEquals(read.toList, content.toList))
-            yield ()
-          )
+          for
+            read <- file.reads.compile.to(Chunk).absolve
+            _ <- IO(assertEquals(read.toList, content.toList))
+          yield ()
         )
         .absolve
   }
@@ -98,7 +94,7 @@ final class OpenFileSpec extends EmileSuite:
     // openDeliver with the cancelled flag set, which closes the now-orphaned fd. Iterated, with the
     // process descriptor count checked before and after, so a leaked descriptor per iteration would show.
     fifo.use: path =>
-      val cancelBlockedOpen = OpenFile.open(Path.of(path)).use(_ => EffIO.succeed(())).absolve.timeout(200.millis).attempt.void
+      val cancelBlockedOpen = OpenFile.open(Path.of(path)).use(_ => Eff.succeed(())).absolve.timeout(200.millis).attempt.void
       val unblock = IO.blocking { val w = new FileOutputStream(path); w.close() }
       (for
         before <- fdCount

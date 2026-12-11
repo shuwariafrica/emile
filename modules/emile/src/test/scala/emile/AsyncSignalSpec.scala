@@ -17,54 +17,50 @@ package emile
 
 import scala.concurrent.duration.*
 
-import boilerplate.effect.EffIO
+import boilerplate.effect.Eff
 import cats.effect.IO
 
-// Covers [[AsyncSignal]]: a fire surfaces on the fires stream, rapid fires coalesce to a single
+// Covers `AsyncSignal`: a fire surfaces on the fires stream, rapid fires coalesce to a single
 // pending wake-up, and a second concurrent consumer fails with
-// [[EmileError.IO.ConflictingOperation]].
+// `EmileError.IO.ConflictingOperation`.
 final class AsyncSignalSpec extends EmileSuite:
 
   test("fire delivers a wake-up to fires") {
-    AsyncSignal.resource
-      .use(signal => signal.fire *> signal.fires.head.compile.drain)
+    AsyncSignal.create
+      .flatMap(signal => signal.fire *> signal.fires.head.compile.drain)
       .absolve
       .timeout(5.seconds)
   }
 
   test("rapid fires coalesce to a single pending wake-up") {
-    AsyncSignal.resource
-      .use(signal =>
-        EffIO.liftF(
-          for
-            _ <- signal.fire.absolve *> signal.fire.absolve *> signal.fire.absolve
-            _ <- signal.fires.head.compile.drain.absolve
-            // the capacity-one buffer is now drained: a second wake-up must not be waiting, so the
-            // three fires collapsed to one
-            again <- signal.fires.head.compile.drain.absolve.timeout(300.millis).attempt
-            _ <- IO(assert(again.isLeft, s"expected the coalesced buffer to be empty, got: $again"))
-          yield ()
-        )
+    AsyncSignal.create
+      .flatMap(signal =>
+        for
+          _ <- signal.fire *> signal.fire *> signal.fire
+          _ <- signal.fires.head.compile.drain.absolve
+          // the capacity-one buffer is now drained: a second wake-up must not be waiting, so the
+          // three fires collapsed to one
+          again <- signal.fires.head.compile.drain.absolve.timeout(300.millis).attempt
+          _ <- IO(assert(again.isLeft, s"expected the coalesced buffer to be empty, got: $again"))
+        yield ()
       )
       .absolve
       .timeout(5.seconds)
   }
 
   test("a second concurrent fires consumer fails fast with ConflictingOperation") {
-    AsyncSignal.resource
-      .use(signal =>
-        EffIO.liftF(
-          for
-            // the first consumer holds the single-consumer slot; with no fire it blocks on take
-            consuming <- signal.fires.compile.drain.absolve.start
-            _ <- IO.sleep(100.millis)
-            result <- signal.fires.head.compile.toList.either
-            _ <- consuming.cancel
-            _ <- IO(result match
-                   case Left(EmileError.IO.ConflictingOperation) => ()
-                   case other => fail(s"expected ConflictingOperation, got: $other"))
-          yield ()
-        )
+    AsyncSignal.create
+      .flatMap(signal =>
+        for
+          // the first consumer holds the single-consumer slot; with no fire it blocks on take
+          consuming <- signal.fires.compile.drain.absolve.start
+          _ <- IO.sleep(100.millis)
+          result <- signal.fires.head.compile.toList.either.absolve
+          _ <- consuming.cancel
+          _ <- IO(result match
+                 case Left(EmileError.IO.ConflictingOperation) => ()
+                 case other => fail(s"expected ConflictingOperation, got: $other"))
+        yield ()
       )
       .absolve
       .timeout(5.seconds)

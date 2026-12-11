@@ -18,18 +18,15 @@ package emile.compress.zlib
 import scala.scalanative.unsafe.*
 
 import boilerplate.Slice
-import boilerplate.effect.EffIO
+import boilerplate.effect.Eff
+import boilerplate.effect.EffResource
+import boilerplate.stream.EffPipe
 import cats.effect.IO
-import cats.effect.Resource
 import fs2.Chunk
 import fs2.Stream
 
-import emile.EmIO
-import emile.EmPipe
-import emile.EmResource
 import emile.compress.Budget
 import emile.compress.CompressError
-import emile.widen
 
 /** Streaming DEFLATE decompression over zlib-ng, expecting the [[Framing]] the parameters name and
   * enforcing their [[Budget]] on the output. The Level-1 [[Inflate.decompress]] pipe decompresses a
@@ -56,8 +53,8 @@ object Inflate:
     /** Decompress `input`, returning the output it yields and enforcing the [[Budget]] on the
       * cumulative total across every call.
       */
-    def update(input: Slice): EmIO[CompressError, Chunk[Byte]] =
-      EffIO.delay(
+    def update(input: Slice): Eff[CompressError, Chunk[Byte]] =
+      Eff.delay(
         Native.inflate(stream, scratch, input, budget, total) match
           case Right(step) =>
             total = step.total
@@ -69,48 +66,47 @@ object Inflate:
     /** Reset to an empty LZ77 window and clear the budget tally, so the next message decompresses
       * independently - the `no_context_takeover` behaviour RFC 7692 requires.
       */
-    def reset: EmIO[Nothing, Unit] =
-      EffIO.liftF(IO {
+    def reset: Eff[Nothing, Unit] =
+      IO {
         val _ = zlibng.zng_inflateReset(stream)
         total = 0L
         finished = false
-      })
+      }
 
     // Fails with Truncated when the pipe's input ended before the codec reached Z_STREAM_END.
-    private[zlib] def finishCheck: EmIO[CompressError, Unit] =
-      EffIO.delay(if finished then Right(()) else Left(CompressError.Truncated))
+    private[zlib] def finishCheck: Eff[CompressError, Unit] =
+      Eff.delay(if finished then Right(()) else Left(CompressError.Truncated))
   end Session
 
   /** An inflate context, released (freeing the native stream) when the resource closes. */
-  def session(params: InflateParams): EmResource[Nothing, Session] =
-    Resource.make[EffIO.Of[Nothing], Session](acquire(params))(release)
+  def session(params: InflateParams): EffResource[Nothing, Session] =
+    EffResource.make[Nothing, Session](acquire(params))(release)
 
   /** Decompress a byte stream under `params`, failing with [[CompressError.Truncated]] if it ends
     * before the DEFLATE stream completes.
     */
-  def decompress(params: InflateParams): EmPipe[CompressError, Byte, Byte] =
+  def decompress(params: InflateParams): EffPipe[CompressError, Byte, Byte] =
     input =>
       Stream
-        .resource(session(params).widen[CompressError])
+        .resource(session(params).absolve)
         .flatMap: session =>
           input.chunks.evalMap(chunk => session.update(Native.chunkSlice(chunk))).flatMap(Stream.chunk) ++
             Stream.exec(session.finishCheck)
 
-  private def acquire(params: InflateParams): EmIO[Nothing, Session] =
-    EffIO.liftF(
-      IO(Native.create()).flatMap: stream =>
-        IO(zlibng.zng_inflateInit2(stream, Framing.bits(params.framing)))
-          .flatMap: code =>
-            if code == ZConst.Ok then IO(new Session(stream, Native.scratch(), params.budget))
-            else
-              IO(Native.freeStream(stream)) *>
-                IO.raiseError(CompressError.Unexpected(new IllegalStateException(s"zlib-ng inflateInit2 failed with code $code")))
-    )
+  private def acquire(params: InflateParams): Eff[Nothing, Session] =
 
-  private def release(session: Session): EmIO[Nothing, Unit] =
-    EffIO.liftF(IO {
+    IO(Native.create()).flatMap: stream =>
+      IO(zlibng.zng_inflateInit2(stream, Framing.bits(params.framing)))
+        .flatMap: code =>
+          if code == ZConst.Ok then IO(new Session(stream, Native.scratch(), params.budget))
+          else
+            IO(Native.freeStream(stream)) *>
+              IO.raiseError(CompressError.Unexpected(new IllegalStateException(s"zlib-ng inflateInit2 failed with code $code")))
+
+  private def release(session: Session): Eff[Nothing, Unit] =
+    IO {
       val _ = zlibng.zng_inflateEnd(session.stream)
       Native.free(session.scratch)
       Native.freeStream(session.stream)
-    })
+    }
 end Inflate

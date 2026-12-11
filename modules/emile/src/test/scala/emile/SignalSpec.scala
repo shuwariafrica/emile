@@ -17,17 +17,17 @@ package emile
 
 import scala.concurrent.duration.*
 import scala.scalanative.libc.signal as clib
-import scala.scalanative.posix.signal as posix
 
 import cats.effect.IO
 
-// Covers [[Signal]]: a watched signal raised against the process is delivered to the subscriber.
-// `SIGCHLD` is used - its default disposition is to be ignored, so an early raise cannot terminate
-// the test process.
+// Covers `Signal`: a watched signal raised against the process is delivered to the subscriber.
+// The platform's raisable signal is used - a raise that lands before the watch is installed must
+// not end the test process.
 final class SignalSpec extends EmileSuite:
 
   test("watch receives a signal raised against the process") {
-    val watch = Signal.watch(SignalNumber.SIGCHLD).head.compile.drain.absolve
-    val raise = IO.sleep(150.millis) *> IO(clib.raise(posix.SIGCHLD): Unit)
+    val signum = PlatformFixtures.raisable
+    val watch = Signal.watch(signum).head.compile.drain.absolve
+    val raise = IO.sleep(150.millis) *> IO(clib.raise(SignalNumber.unwrap(signum)): Unit)
     watch.both(raise).timeout(5.seconds).void
   }

@@ -18,6 +18,7 @@ package emile
 import scala.annotation.tailrec
 import scala.scalanative.libc.stdlib
 import scala.scalanative.posix.netdb
+import scala.scalanative.posix.netdbOps.addrinfoOps
 import scala.scalanative.posix.sys.socket
 import scala.scalanative.unsafe.CInt
 import scala.scalanative.unsafe.CString
@@ -28,7 +29,7 @@ import scala.scalanative.unsafe.sizeof
 import scala.scalanative.unsafe.toCString
 import scala.scalanative.unsigned.*
 
-import boilerplate.effect.EffIO
+import boilerplate.effect.Eff
 import cats.data.NonEmptyList
 import cats.effect.IO
 import com.comcast.ip4s.Host
@@ -54,19 +55,18 @@ object DNS:
   /** Resolves `host` to the socket addresses it serves at `port`. The result is non-empty - libuv
     * reports success only when at least one address is returned.
     */
-  def resolve(host: Host, port: Port): EmIO[EmileError.DNS, NonEmptyList[SocketAddress[IpAddress]]] =
+  def resolve(host: Host, port: Port): Eff[EmileError.DNS, NonEmptyList[SocketAddress[IpAddress]]] =
     val node = hostString(host)
     lookup(node, port.value.toString, node)
 
   /** Resolves `host` to its IP addresses. The result is non-empty. */
-  def resolve(host: Hostname): EmIO[EmileError.DNS, NonEmptyList[IpAddress]] =
+  def resolve(host: Hostname): Eff[EmileError.DNS, NonEmptyList[IpAddress]] =
     lookup(host.toString, "0", host.toString).map(_.map(_.host))
 
   /** Resolves `addr` to a host name via reverse lookup. */
-  def reverse(addr: IpAddress): EmIO[EmileError.DNS, Hostname] =
-    EffIO
-      .liftF(LibUVPollingSystem.currentPoller)
-      .flatMap(poller => EffIO.attempt(getNameInfo(poller, addr), EmileError.DNS.Unexpected(_)))
+  def reverse(addr: IpAddress): Eff[EmileError.DNS, Hostname] =
+    LibUVPollingSystem.currentPoller
+      .flatMap(poller => Eff.attempt(getNameInfo(poller, addr), EmileError.DNS.Unexpected(_)).absolve)
 
   // IDN must resolve via its ASCII (Punycode) hostname; plain hosts use their text form.
   private def hostString(host: Host): String = host match
@@ -78,10 +78,9 @@ object DNS:
     node: String,
     service: String,
     label: String
-  ): EmIO[EmileError.DNS, NonEmptyList[SocketAddress[IpAddress]]] =
-    EffIO
-      .liftF(LibUVPollingSystem.currentPoller)
-      .flatMap(poller => EffIO.attempt(getAddrInfo(poller, node, service, label), EmileError.DNS.Unexpected(_)))
+  ): Eff[EmileError.DNS, NonEmptyList[SocketAddress[IpAddress]]] =
+    LibUVPollingSystem.currentPoller
+      .flatMap(poller => Eff.attempt(getAddrInfo(poller, node, service, label), EmileError.DNS.Unexpected(_)).absolve)
 
   private def getAddrInfo(
     poller: LibUVPoller,
@@ -95,7 +94,7 @@ object DNS:
         val rc = startGetAddrInfo(poller, req, node, service)
         if rc < 0 then
           stdlib.free(req)
-          cb(Left(DNSMapping.fromCode(rc, label)))
+          cb(Left(DNSMapping.fromCode(ErrorCode(rc), label)))
           None
         else
           CallbackBridge.storeReq(poller, req, addrDeliver(poller, cb, label))
@@ -110,7 +109,7 @@ object DNS:
         val rc = startGetNameInfo(poller, req, addr)
         if rc < 0 then
           stdlib.free(req)
-          cb(Left(DNSMapping.fromCode(rc, addr.toString)))
+          cb(Left(DNSMapping.fromCode(ErrorCode(rc), addr.toString)))
           None
         else
           CallbackBridge.storeReq(poller, req, nameDeliver(poller, cb, addr.toString))
@@ -123,7 +122,7 @@ object DNS:
   ): (Ptr[Byte], Int, Ptr[Byte]) => Unit =
     (req, status, res) =>
       val outcome =
-        if status < 0 then Left(DNSMapping.fromCode(status, label))
+        if status < 0 then Left(DNSMapping.fromCode(ErrorCode(status), label))
         else NonEmptyList.fromList(collectAddresses(res)).toRight(EmileError.DNS.UnknownHost(label))
       LibUV.uv_freeaddrinfo(res)
       CallbackBridge.releaseReq(poller, req)
@@ -136,7 +135,7 @@ object DNS:
   ): (Ptr[Byte], Int, CString) => Unit =
     (req, status, hostname) =>
       val outcome: Either[EmileError.DNS, Hostname] =
-        if status < 0 then Left(DNSMapping.fromCode(status, label))
+        if status < 0 then Left(DNSMapping.fromCode(ErrorCode(status), label))
         else Hostname.fromString(fromCString(hostname)).toRight(EmileError.DNS.UnknownHost(label))
       CallbackBridge.releaseReq(poller, req)
       cb(outcome)
@@ -192,8 +191,10 @@ object DNS:
   ): List[SocketAddress[IpAddress]] =
     if node == null then acc.reverse
     else
-      val entry = SockAddr.read(node._6.asInstanceOf[Ptr[Byte]])
-      walkAddrinfo(node._8.asInstanceOf[Ptr[netdb.addrinfo]], entry.fold(acc)(_ :: acc))
+      // ai_addr and ai_next through posixlib's accessors: the BSD and Windows layouts swap
+      // ai_addr with ai_canonname, and the accessors resolve that at link time.
+      val entry = SockAddr.read(node.ai_addr.asInstanceOf[Ptr[Byte]])
+      walkAddrinfo(node.ai_next, entry.fold(acc)(_ :: acc))
   // scalafix:on DisableSyntax
 
 end DNS

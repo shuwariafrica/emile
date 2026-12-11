@@ -15,6 +15,9 @@
  */
 package emile
 
+import boilerplate.ErrorTest
+import boilerplate.effect.Eff
+import boilerplate.effect.UEff
 import cats.effect.ExitCode
 import cats.effect.IO
 import cats.effect.IOApp
@@ -26,6 +29,17 @@ import cats.effect.unsafe.PollingSystem
 /** A `cats.effect` application whose runtime is driven by the libuv polling system. Extend this and
   * implement [[runEff]]; override [[loopConfig]] to tune the per-worker loops. For an application
   * that ignores its process arguments, extend [[EmileIOApp.Simple]] instead.
+  *
+  * The body's channel is `Throwable`, so an effect of any narrower channel flows in by covariance,
+  * and an override may name its own - `def runEff(args: List[String]): Eff[EmileError, ExitCode]`
+  * is a valid override. A typed error that reaches this boundary is reported by the cats-effect
+  * runtime and the process exits 1; an application that maps failures to exit codes of its own
+  * handles them inside the body instead:
+  *
+  * ```scala
+  * def runEff(args: List[String]): Eff[EmileError, ExitCode] =
+  *   serve(args).either.map(_.fold(_ => ExitCode(2), _ => ExitCode.Success))
+  * ```
   */
 trait EmileIOApp extends IOApp:
 
@@ -38,7 +52,7 @@ trait EmileIOApp extends IOApp:
   def offloadParallelism: Int = LibUVPollingSystem.defaultOffloadParallelism
 
   /** The application body, in the typed-error effect. */
-  def runEff(args: List[String]): EmIO[EmileError, ExitCode]
+  def runEff(args: List[String]): Eff[Throwable, ExitCode]
 
   final override def run(args: List[String]): IO[ExitCode] = runEff(args).absolve
 
@@ -49,7 +63,7 @@ end EmileIOApp
 object EmileIOApp:
 
   /** An [[EmileIOApp]] for an application that ignores its process arguments and always completes
-    * with [[cats.effect.ExitCode.Success]].
+    * with [[cats.effect.ExitCode.Success ExitCode.Success]].
     */
   trait Simple extends IOApp.Simple:
 
@@ -62,7 +76,7 @@ object EmileIOApp:
     def offloadParallelism: Int = LibUVPollingSystem.defaultOffloadParallelism
 
     /** The application body, in the typed-error effect. */
-    def runEff: EmIO[EmileError, Unit]
+    def runEff: Eff[Throwable, Unit]
 
     final override def run: IO[Unit] = runEff.absolve
 
@@ -95,29 +109,62 @@ object Emile:
   def runtime(config: LoopConfig, offloadParallelism: Int): Resource[IO, IORuntime] =
     Resource.make(IO.delay(unsafeRuntime(config, offloadParallelism)))(rt => IO.delay(rt.shutdown()))
 
-  /** Builds a libuv `IORuntime` whose shutdown the caller owns. The [[runtime]] resources and the
-    * synchronous [[runEff]] runners are layered on this.
+  /** Build a libuv `IORuntime` with the default [[LoopConfig]] whose shutdown the caller owns - the
+    * foreign-entry seam the [[runtime]] resources wrap, for an embedder with no ambient runtime to
+    * run a `Resource` in.
+    *
+    * Three rules bound its use, and breaking any of them is a native fault rather than an
+    * exception. Create it on the thread that initialised the Scala Native runtime. Shut it down
+    * with `IORuntime.shutdown()`, from any thread the runtime created or registered. And never
+    * enter Scala from a thread the runtime did not create: a foreign thread must cross into the
+    * process through C alone - which is what [[Inbox]] exists to make possible.
     */
-  private[emile] def unsafeRuntime(config: LoopConfig): IORuntime =
+  def unsafeRuntime(): IORuntime = unsafeRuntime(LoopConfig.default)
+
+  /** As the no-argument [[unsafeRuntime]], with the loop tuned by `config`. The same three rules
+    * bound its use.
+    */
+  def unsafeRuntime(config: LoopConfig): IORuntime =
     unsafeRuntime(config, LibUVPollingSystem.defaultOffloadParallelism)
 
-  private[emile] def unsafeRuntime(config: LoopConfig, offloadParallelism: Int): IORuntime =
+  /** As the no-argument [[unsafeRuntime]], with the loop tuned by `config` and an offload lane of
+    * `offloadParallelism` threads. The same three rules bound its use.
+    */
+  def unsafeRuntime(config: LoopConfig, offloadParallelism: Int): IORuntime =
     IORuntimeBuilder().setPollingSystem(LibUVPollingSystem(config, offloadParallelism)).build()
 
   /** Run a typed-error effect to completion on a fresh libuv `IORuntime` with the default
     * [[LoopConfig]] and return its typed result, shutting the runtime down afterwards - for driving
-    * emile from a foreign entry point that owns its own control flow. An `EmileError` stays a value
-    * to match on rather than being raised; a `Runtime` defect still raises, as it is a bug, not a
-    * value. To run a whole application whose error should fail the process, extend [[EmileIOApp]].
+    * emile from a foreign entry point that owns its own control flow. The error stays a value to
+    * match on rather than being raised, whatever channel it is - a union of emile's errors and the
+    * caller's own reifies arm by arm; a defect still raises, as it is a bug, not a value. To run a
+    * whole application whose error should fail the process, extend [[EmileIOApp]].
     */
-  def runEff[A](eff: EmIO[EmileError, A]): Either[EmileError, A] = runEff(LoopConfig.default)(eff)
+  def runEff[E <: Throwable, A](eff: Eff[E, A])(using ErrorTest[E]): Either[E, A] =
+    runEff(LoopConfig.default)(eff)
 
   /** Run a typed-error effect to completion on a fresh libuv `IORuntime` tuned by `config` and
     * return its typed result, shutting the runtime down afterwards.
     */
-  def runEff[A](config: LoopConfig)(eff: EmIO[EmileError, A]): Either[EmileError, A] =
+  def runEff[E <: Throwable, A](config: LoopConfig)(eff: Eff[E, A])(using ErrorTest[E]): Either[E, A] =
     val rt = unsafeRuntime(config)
-    try eff.either.unsafeRunSync()(using rt)
+    try eff.either.absolve.unsafeRunSync()(using rt)
+    finally rt.shutdown()
+
+  /** Run an infallible effect to completion on a fresh libuv `IORuntime` with the default
+    * [[LoopConfig]] and return its value, shutting the runtime down afterwards. There is no typed
+    * error to report, so there is no `Either` to unwrap; a defect still raises.
+    *
+    * This is also what stops an infallible effect from being reified by the general overload:
+    * resolving that one's `ErrorTest` against an infallible channel widens `E` to `Throwable`,
+    * whose test is the identity, and every defect would come back as a `Left` rather than raising.
+    */
+  def runEff[A](eff: UEff[A]): A = runEff(LoopConfig.default)(eff)
+
+  /** As the no-config [[runEff]] for an infallible effect, with the loop tuned by `config`. */
+  def runEff[A](config: LoopConfig)(eff: UEff[A]): A =
+    val rt = unsafeRuntime(config)
+    try eff.absolve.unsafeRunSync()(using rt)
     finally rt.shutdown()
 
 end Emile

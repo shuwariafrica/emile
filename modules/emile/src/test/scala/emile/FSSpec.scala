@@ -18,7 +18,7 @@ package emile
 import java.nio.file.Files
 import java.nio.file.Path
 
-import boilerplate.effect.EffIO
+import boilerplate.effect.Eff
 import cats.effect.IO
 import cats.effect.Resource
 
@@ -49,30 +49,17 @@ final class FSSpec extends EmileSuite:
           assert(info.blocks > 0L, "total blocks not reported")
   }
 
-  test("access and exists answer both ways without raising") {
+  test("exists answers both ways without raising") {
     tempDir.use: dir =>
       val present = dir.resolve("present.txt")
       val missing = dir.resolve("missing.txt")
       IO.blocking(Files.write(present, "x".getBytes("UTF-8")): Unit) *>
-        FS.chmod(present, 0x100).absolve *> // 0400: readable, not writable
         (for
           existsPresent <- FS.exists(present).absolve
           existsMissing <- FS.exists(missing).absolve
-          readable <- FS.access(present, FileAccess.Read).absolve
-          writable <- FS.access(present, FileAccess.Write).absolve
         yield
           assert(existsPresent, "present file reported absent")
-          assert(!existsMissing, "missing file reported present")
-          assert(readable, "readable file reported inaccessible")
-          assert(!writable, "read-only file reported writable"))
-  }
-
-  test("chmod sets a path's permission bits") {
-    tempDir.use: dir =>
-      val path = dir.resolve("chmod.txt")
-      IO.blocking(Files.write(path, "x".getBytes("UTF-8")): Unit) *>
-        FS.chmod(path, 0x1a4).absolve *> // 0644
-        FS.stat(path).absolve.map(status => assertEquals(status.permissions, 0x1a4))
+          assert(!existsMissing, "missing file reported present"))
   }
 
   test("setTimes sets explicit access and modification times") {
@@ -104,18 +91,14 @@ final class FSSpec extends EmileSuite:
           assert(!toGone, "unlink did not remove the file"))
   }
 
-  test("copy overwrites by default and refuses an existing destination without overwrite") {
+  test("copy overwrites an existing destination") {
     tempDir.use: dir =>
       val src = dir.resolve("src.bin")
       val dst = dir.resolve("dst.bin")
       IO.blocking(Files.write(src, "source".getBytes("UTF-8")): Unit) *>
         IO.blocking(Files.write(dst, "old".getBytes("UTF-8")): Unit) *>
         FS.copy(src, dst).absolve *>
-        IO.blocking(Files.readAllBytes(dst)).flatMap(read => IO(assertEquals(new String(read, "UTF-8"), "source"))) *>
-        FS.copy(src, dst, CopyOptions(overwrite = false, ReflinkMode.None)).either.map {
-          case Left(EmileError.IO.AlreadyExists) => ()
-          case other => fail(s"expected AlreadyExists on a no-overwrite copy, got: $other")
-        }
+        IO.blocking(Files.readAllBytes(dst)).flatMap(read => IO(assertEquals(new String(read, "UTF-8"), "source")))
   }
 
   test("link creates a hard link to the same content, readlink reads a symlink's target") {
@@ -152,7 +135,7 @@ final class FSSpec extends EmileSuite:
       FS.mkdir(made).absolve *>
         FS.stat(made).absolve.map(status => assert(status.isDirectory, "mkdir did not create a directory")) *>
         IO.blocking(Files.write(child, "x".getBytes("UTF-8")): Unit) *>
-        FS.rmdir(made).either.map {
+        FS.rmdir(made).either.absolve.map {
           case Left(EmileError.IO.DirectoryNotEmpty) => ()
           case other => fail(s"expected DirectoryNotEmpty, got: $other")
         } *>

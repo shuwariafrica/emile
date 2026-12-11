@@ -17,7 +17,7 @@ package emile
 
 import scala.concurrent.duration.*
 
-import boilerplate.effect.EffIO
+import boilerplate.effect.Eff
 import cats.effect.IO
 import cats.effect.Ref
 import fs2.Chunk
@@ -39,8 +39,7 @@ final class ServeSpec extends EmileSuite:
   test("serve echoes across many concurrent connections") {
     TCP
       .bind(anyLoopback, TCPOptions.server)
-      .widen[EmileError]
-      .use(server => EffIO.liftF(serveEcho(server, 12)))
+      .use(server => serveEcho(server, 12))
       .absolve
       .timeout(20.seconds)
   }
@@ -48,8 +47,7 @@ final class ServeSpec extends EmileSuite:
   test("serve isolates a failing handler and keeps serving siblings") {
     TCP
       .bind(anyLoopback, TCPOptions.server)
-      .widen[EmileError]
-      .use(server => EffIO.liftF(serveIsolation(server, 6)))
+      .use(server => serveIsolation(server, 6))
       .absolve
       .timeout(20.seconds)
   }
@@ -57,8 +55,7 @@ final class ServeSpec extends EmileSuite:
   test("serve reports a handler defect through onError as IO.Unexpected") {
     TCP
       .bind(anyLoopback, TCPOptions.server)
-      .widen[EmileError]
-      .use(server => EffIO.liftF(serveDefect(server)))
+      .use(server => serveDefect(server))
       .absolve
       .timeout(20.seconds)
   }
@@ -66,8 +63,7 @@ final class ServeSpec extends EmileSuite:
   test("serve wraps a defect even when onError leaves the handler's error type unconstrained") {
     TCP
       .bind(anyLoopback, TCPOptions.server)
-      .widen[EmileError]
-      .use(server => EffIO.liftF(serveDefectUntypedOnError(server)))
+      .use(server => serveDefectUntypedOnError(server))
       .absolve
       .timeout(20.seconds)
   }
@@ -78,7 +74,7 @@ final class ServeSpec extends EmileSuite:
         .read(payload.size)
         .flatMap:
           case Some(chunk) => socket.write(chunk)
-          case None => EffIO.succeed(())
+          case None => Eff.succeed(())
     for
       shutdown <- IO.deferred[Unit]
       serveFib <- server.serve(8, shutdown.get)(handler)(_ => IO.unit).absolve.start
@@ -90,22 +86,19 @@ final class ServeSpec extends EmileSuite:
   private def echoClient(server: TCPServer): IO[Unit] =
     TCP
       .connect(server.address)
-      .widen[EmileError]
       .use(socket =>
-        EffIO.liftF(
-          for
-            _ <- socket.write(payload).absolve
-            echo <- socket.read(payload.size).absolve
-            _ <- IO(assertEquals(echo.fold(List.empty[Byte])(_.toList), payload.toList))
-          yield ()
-        )
+        for
+          _ <- socket.write(payload).absolve
+          echo <- socket.read(payload.size).absolve
+          _ <- IO(assertEquals(echo.fold(List.empty[Byte])(_.toList), payload.toList))
+        yield ()
       )
       .absolve
 
   private def serveIsolation(server: TCPServer, n: Int): IO[Unit] =
     // Every handler fails; a resilient serve reports each through onError and keeps accepting, so all n
     // failures are observed and serve still shuts down cleanly.
-    val handler = (_: TCPSocket) => EffIO.fail[EmileError.IO](EmileError.IO.BrokenPipe)
+    val handler = (_: TCPSocket) => Eff.fail[EmileError.IO](EmileError.IO.BrokenPipe)
     for
       shutdown <- IO.deferred[Unit]
       errors <- Ref[IO].of(0)
@@ -123,8 +116,8 @@ final class ServeSpec extends EmileSuite:
   // The handler's channel is ascribed: inferring it would collapse to Nothing and select the infallible
   // overload instead, leaving the general one - the one that reifies E - untested.
   private def serveDefectUntypedOnError(server: TCPServer): IO[Unit] =
-    val handler: TCPSocket => EmIO[EmileError.IO, Unit] =
-      _ => EffIO.liftF(IO.raiseError[Unit](new RuntimeException("handler defect")))
+    val handler: TCPSocket => Eff[EmileError.IO, Unit] =
+      _ => IO.raiseError[Unit](new RuntimeException("handler defect"))
     for
       shutdown <- IO.deferred[Unit]
       messages <- Ref[IO].of(List.empty[String])
@@ -140,7 +133,7 @@ final class ServeSpec extends EmileSuite:
   // Distinguishing a handler defect from its typed error is a runtime test on the handler's E. Were that
   // test ever to widen to Throwable, the defect would reach onError raw and this assertion would catch it.
   private def serveDefect(server: TCPServer): IO[Unit] =
-    val handler = (_: TCPSocket) => EffIO.liftF(IO.raiseError[Unit](new RuntimeException("handler defect")))
+    val handler = (_: TCPSocket) => IO.raiseError[Unit](new RuntimeException("handler defect"))
     for
       shutdown <- IO.deferred[Unit]
       seen <- IO.deferred[EmileError.IO]
@@ -155,7 +148,7 @@ final class ServeSpec extends EmileSuite:
     yield ()
 
   private def connectClose(server: TCPServer): IO[Unit] =
-    TCP.connect(server.address).widen[EmileError].use(_ => EffIO.succeed(())).absolve
+    TCP.connect(server.address).use(_ => Eff.succeed(())).absolve
 
   private def waitUntil(cond: IO[Boolean]): IO[Unit] =
     cond.flatMap(done => if done then IO.unit else IO.sleep(20.millis) *> waitUntil(cond))

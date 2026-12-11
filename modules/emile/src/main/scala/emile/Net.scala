@@ -17,7 +17,7 @@ package emile
 
 import scala.scalanative.unsafe.*
 
-import boilerplate.effect.EffIO
+import boilerplate.effect.Eff
 import cats.effect.IO
 
 import emile.unsafe.LibUV
@@ -30,8 +30,8 @@ object Net:
     * one per bound address, so a dual-stack interface appears several times under one name. Reads
     * host state directly; it needs no libuv loop.
     */
-  def interfaces: EmIO[EmileError.IO, List[InterfaceAddress]] =
-    EffIO.attempt(IO.delay(enumerate()).flatMap(IO.fromEither), EmileError.IO.Unexpected(_))
+  def interfaces: Eff[EmileError.IO, List[InterfaceAddress]] =
+    Eff.attempt(IO.delay(enumerate()).flatMap(IO.fromEither), EmileError.IO.Unexpected(_))
 
   // FFI: the addresses out-parameter, sockaddr-union reinterpretation, and the single-block free.
   // scalafix:off DisableSyntax
@@ -40,7 +40,7 @@ object Net:
     val addresses = stackalloc[Ptr[LibUV.IfAddr]]()
     val count = stackalloc[CInt]()
     val rc = LibUV.uv_interface_addresses(addresses, count)
-    if rc < 0 then Left(IOMapping.fromCode(rc))
+    if rc < 0 then Left(IOMapping.fromCode(ErrorCode(rc)))
     else
       val base = !addresses
       val n = !count

@@ -20,9 +20,11 @@ import scala.scalanative.unsafe.*
 import scala.scalanative.unsigned.*
 
 import boilerplate.Slice
-import boilerplate.effect.EffIO
+import boilerplate.effect.Eff
+import boilerplate.effect.EffResource
+import boilerplate.stream.EffPipe
+import boilerplate.stream.EffStream
 import cats.effect.IO
-import cats.effect.Resource
 import fs2.Stream
 
 import emile.unsafe.LibUV
@@ -43,11 +45,7 @@ enum FdKind derives CanEqual:
   * [[Tty.resizes]]; a pseudo-terminal whose controller never set dimensions legitimately reads
   * `WinSize(0, 0)`.
   */
-final case class WinSize(cols: Int, rows: Int)
-
-/** Equality for [[WinSize]]. */
-object WinSize:
-  given CanEqual[WinSize, WinSize] = CanEqual.derived
+final case class WinSize(cols: Int, rows: Int) derives CanEqual
 
 /** A terminal handle, backed by a `uv_tty_t`. Acquired through [[Tty$ Tty]] over a terminal file
   * descriptor; a non-terminal descriptor is rejected at [[Tty.open]]. It shares the byte-stream
@@ -76,10 +74,10 @@ object Tty:
     * duplicate, so the caller's descriptor is unaffected. A non-terminal `fd` fails with
     * [[EmileError.IO.InvalidArgument]].
     */
-  def open(fd: Int): EmResource[EmileError.IO, Tty] =
-    Resource.make[EffIO.Of[EmileError.IO], Tty](openAcquire(fd))(tty => EffIO.liftF(release(tty)))
+  def open(fd: Int): EffResource[EmileError.IO, Tty] =
+    EffResource.make[EmileError.IO, Tty](openAcquire(fd))(tty => release(tty))
 
-  given CanEqual[Tty, Tty] = CanEqual.derived
+  given canEqual: CanEqual[Tty, Tty] = CanEqual.derived
 
   extension (tty: Tty)
 
@@ -96,45 +94,45 @@ object Tty:
       * reports; and a non-signal hard exit by a shutdown hook. Signals a caller owns through
       * [[Signal$ Signal]] - `SIGINT`, `SIGTERM`, `SIGTSTP` - are untouched.
       */
-    def raw: EmResource[EmileError.IO, Unit] =
-      Resource.make[EffIO.Of[EmileError.IO], Unit](rawAcquire(tty))(_ => EffIO.liftF(rawRelease(tty)))
+    def raw: EffResource[EmileError.IO, Unit] =
+      EffResource.make[EmileError.IO, Unit](rawAcquire(tty))(_ => rawRelease(tty))
 
     /** The current window size. `WinSize(0, 0)` is a legitimate reading on a pseudo-terminal whose
       * controller never set dimensions - fall back to a default where a real size is required.
       */
-    def size: EmIO[EmileError.IO, WinSize] = winSize(tty)
+    def size: Eff[EmileError.IO, WinSize] = winSize(tty)
 
     /** The window size now, then a fresh reading on each `SIGWINCH` - the resize feed for a
       * terminal UI, over the shared [[Signal$ Signal]] machinery.
       */
-    def resizes: EmStream[EmileError.IO, WinSize] =
-      Stream.eval[EmIO.Of[EmileError.IO], WinSize](winSize(tty)) ++
+    def resizes: EffStream[EmileError.IO, WinSize] =
+      Stream.eval[Eff.Of[EmileError.IO], WinSize](winSize(tty)) ++
         Signal.watch(SignalNumber.SIGWINCH).evalMap(_ => winSize(tty))
 
     /** A back-pressured byte stream over a persistent libuv read - terminal input, byte by byte. */
-    def reads: EmStream[EmileError.IO, Byte] = StreamCore.reads(tty)
+    def reads: EffStream[EmileError.IO, Byte] = StreamCore.reads(tty)
 
     /** Reads one chunk and hands `f` a borrowed [[boilerplate.Slice Slice]] over the receive
       * buffer, sparing a copy. The slice is valid only while `f` runs, as the next read reuses the
       * buffer, so `f` must not retain it. `None` at end of input.
       */
-    inline def read[E <: Throwable, A](f: Slice => EmIO[E, A]): EmIO[EmileError.IO | E, Option[A]] =
+    inline def read[E <: Throwable, A](f: Slice => Eff[E, A]): Eff[EmileError.IO | E, Option[A]] =
       StreamCore.readPtrOnce(tty, f)
 
     /** Reads continuously, running `onChunk` inline on the owning loop thread with a borrowed
       * [[boilerplate.Slice Slice]] over each chunk until end of input. `onChunk` must neither block
       * nor retain its slice past returning; a `Left(e)` stops the read early.
       */
-    inline def consume[E <: Throwable](onChunk: Slice => Either[E, Unit]): EmIO[EmileError.IO | E, Unit] =
+    inline def consume[E <: Throwable](onChunk: Slice => Either[E, Unit]): Eff[EmileError.IO | E, Unit] =
       StreamCore.consumeAll(tty, onChunk)
 
     /** Write `slice` with no copy. The region is borrowed by the write until the effect completes,
       * so do not mutate the written range while it is in flight.
       */
-    inline def write(slice: Slice): EmIO[EmileError.IO, Unit] = StreamCore.writeSlice(tty, slice)
+    inline def write(slice: Slice): Eff[EmileError.IO, Unit] = StreamCore.writeSlice(tty, slice)
 
     /** A pipe that writes every byte the source emits to the terminal, chunk-by-chunk. */
-    def writes: EmPipe[EmileError.IO, Byte, Nothing] = StreamCore.writes(tty)
+    def writes: EffPipe[EmileError.IO, Byte, Nothing] = StreamCore.writes(tty)
 
   end extension
 
@@ -148,8 +146,8 @@ object Tty:
 
   private def poller(tty: Tty): LibUVPoller = LiveHandle.poller(tty.live)
 
-  private def openAcquire(fd: Int): EmIO[EmileError.IO, Tty] =
-    EffIO.lift(
+  private def openAcquire(fd: Int): Eff[EmileError.IO, Tty] =
+    Eff.lift(
       for
         poller <- LibUVPollingSystem.currentPoller
         handle <- IO(allocHandle())
@@ -159,13 +157,13 @@ object Tty:
 
   private def release(tty: Tty): IO[Unit] = StreamCore.release(tty)
 
-  private def winSize(tty: Tty): EmIO[EmileError.IO, WinSize] =
-    EffIO.lift(Routing.onOwner(poller(tty))(LiveHandle.tryUse(tty.live, closedWinSize)(readWinSize)))
+  private def winSize(tty: Tty): Eff[EmileError.IO, WinSize] =
+    Eff.lift(Routing.onOwner(poller(tty))(LiveHandle.tryUse(tty.live, closedWinSize)(readWinSize)))
 
   private val closedWinSize: Either[EmileError.IO, WinSize] = Left(EmileError.IO.AlreadyClosed)
 
-  private def rawAcquire(tty: Tty): EmIO[EmileError.IO, Unit] =
-    EffIO.lift(
+  private def rawAcquire(tty: Tty): Eff[EmileError.IO, Unit] =
+    Eff.lift(
       Routing.onOwner(poller(tty)):
         if !TtyRawRestore.install() then Left(EmileError.IO.ConflictingOperation)
         else
@@ -175,7 +173,7 @@ object Tty:
             val rc = LibUV.uv_tty_set_mode(handle, LibUV.UV_TTY_MODE_RAW_VT)
             if rc < 0 then
               TtyRawRestore.uninstall()
-              Left(IOMapping.fromCode(rc))
+              Left(IOMapping.fromCode(ErrorCode(rc)))
             else Right(())
     )
 
@@ -200,14 +198,14 @@ object Tty:
 
   // A non-terminal fd is UV_EINVAL, surfaced with the offending descriptor rather than a bare code.
   private def initError(rc: Int, fd: Int): EmileError.IO =
-    if rc == ErrorCode.UV_EINVAL then EmileError.IO.InvalidArgument(s"file descriptor $fd is not a terminal")
-    else IOMapping.fromCode(rc)
+    if rc == ErrorCode.EINVAL.value then EmileError.IO.InvalidArgument(s"file descriptor $fd is not a terminal")
+    else IOMapping.fromCode(ErrorCode(rc))
 
   private def readWinSize(handle: Ptr[Byte]): Either[EmileError.IO, WinSize] =
     val width = stackalloc[CInt]()
     val height = stackalloc[CInt]()
     val rc = LibUV.uv_tty_get_winsize(handle, width, height)
-    if rc < 0 then Left(IOMapping.fromCode(rc))
+    if rc < 0 then Left(IOMapping.fromCode(ErrorCode(rc)))
     else Right(WinSize(!width, !height))
 
   private def allocHandle(): Ptr[Byte] =

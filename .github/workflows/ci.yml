@@ -29,52 +29,46 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # glibc on Oracle Linux 10 - the RHEL 10 libuv 1.51.x floor.
           - link: dynamic
             family: linux
             arch: x86_64
             runtime: "glibc"
             runner: ubuntu-26.04
-            dockerImage: shuwariafrica/el10-jdk:21
+            dockerImage: shuwariafrica/el10-jdk:25
           - link: dynamic
             family: linux
             arch: aarch64
             runtime: "glibc"
             runner: ubuntu-26.04-arm
-            dockerImage: shuwariafrica/el10-jdk:21
-          # musl on Alpine 3.23 (release track, libuv 1.51.x, ships libuv-static for the static link).
-          # These fail until a Scala Native release carries scala-native PR #4934 (sigaltstack/SIGSTKSZ fix
-          # for musl; merged, unreleased at 0.5.12). The dynamic-musl cells stay as non-blocking coverage; the
-          # static-musl cells are disabled entirely - the static link fails hard on the same defect and only
-          # adds red noise. On the SN release: uncomment both static cells and drop `continueOnError` from all four.
+            dockerImage: shuwariafrica/el10-jdk:25
           - link: dynamic
             family: linux
             arch: x86_64
             runtime: "musl"
             runner: ubuntu-26.04
-            dockerImage: shuwariafrica/alpine-jdk:21
-            continueOnError: true
+            dockerImage: shuwariafrica/alpine-jdk:25
+          # Non-blocking until an aarch64 run shows musl green there, as x86_64 runs have.
           - link: dynamic
             family: linux
             arch: aarch64
             runtime: "musl"
             runner: ubuntu-26.04-arm
-            dockerImage: shuwariafrica/alpine-jdk:21
+            dockerImage: shuwariafrica/alpine-jdk:25
             continueOnError: true
-          # - link: static
-          #   family: linux
-          #   arch: x86_64
-          #   runtime: "musl"
-          #   runner: ubuntu-26.04
-          #   dockerImage: shuwariafrica/alpine-jdk:21
-          #   continueOnError: true
-          # - link: static
-          #   family: linux
-          #   arch: aarch64
-          #   runtime: "musl"
-          #   runner: ubuntu-26.04-arm
-          #   dockerImage: shuwariafrica/alpine-jdk:21
-          #   continueOnError: true
+          - link: static
+            family: linux
+            arch: x86_64
+            runtime: "musl"
+            runner: ubuntu-26.04
+            dockerImage: shuwariafrica/alpine-jdk:25
+          # Non-blocking until an aarch64 run shows musl green there, as x86_64 runs have.
+          - link: static
+            family: linux
+            arch: aarch64
+            runtime: "musl"
+            runner: ubuntu-26.04-arm
+            dockerImage: shuwariafrica/alpine-jdk:25
+            continueOnError: true
     runs-on: ${{ matrix.runner }}
     continue-on-error: ${{ matrix.continueOnError == true }}
     env:
@@ -91,6 +85,23 @@ jobs:
         uses: coursier/cache-action@ee0650f98295f27a505e4bfd284c9bfaa913a465 # v9.0.1
       - name: Run tests
         run: timeout -k 30s 25m ./project/scripts/run-sbt.sh -batch "Test/testOnly *"
+      # Under classified NIR every published module's content sits under an <os>-<arch> classifier,
+      # so a release has to be assembled from one job per target rather than from a single runner.
+      # Staging is UNSIGNED - the release job signs the merged tree centrally. glibc and musl of one
+      # arch produce the SAME classifier, so only the glibc cell of each arch stages; the manifest-only
+      # placeholders on the main coordinates are identical from every cell and merge harmlessly, with
+      # linux-x86_64 as their canonical source.
+      - name: Stage classified artefacts
+        if: startsWith(github.ref, 'refs/tags/v') && matrix.runtime == 'glibc' && matrix.link == 'dynamic'
+        run: timeout -k 30s 30m ./project/scripts/run-sbt.sh -batch publish
+      - name: Upload staging tree
+        if: startsWith(github.ref, 'refs/tags/v') && matrix.runtime == 'glibc' && matrix.link == 'dynamic'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: staging-${{ matrix.family }}-${{ matrix.arch }}
+          path: target/sona-staging/**
+          retention-days: 1
+          if-no-files-found: error
       - name: Static-linkage assertion
         if: matrix.link == 'static'
         run: |
@@ -111,7 +122,7 @@ jobs:
   static-analysis:
     name: analyse
     runs-on: ubuntu-26.04
-    container: shuwariafrica/el10-jdk:21@sha256:06f9ac141b63cd2205a19437b37ba0ee38d92709eddbbf18e954a2cba53ea8cd
+    container: shuwariafrica/el10-jdk:25@sha256:8d89022ed9a9ad7984b35341c638a236e4037470f2bda3dd4faff8731d5c9e6c
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -133,6 +144,10 @@ jobs:
         id: headers
         continue-on-error: true
         run: timeout -k 30s 10m sbt --server -batch headerCheckAll
+      - name: Verify the Shared Sources Against the Platform Contract
+        id: contract
+        continue-on-error: true
+        run: timeout -k 30s 15m sbt --server -batch "emile-contract/Test/compile"
       - name: Check for failures
         if: always()
         run: |
@@ -140,6 +155,7 @@ jobs:
           [[ "${{ steps.scalafmt.outcome }}" == "failure" ]] && failed="$failed scalafmtCheckAll"
           [[ "${{ steps.scalafix.outcome }}" == "failure" ]] && failed="$failed scalafixAll"
           [[ "${{ steps.headers.outcome }}" == "failure" ]] && failed="$failed headerCheckAll"
+          [[ "${{ steps.contract.outcome }}" == "failure" ]] && failed="$failed emile-contract/Test/compile"
           if [[ -n "$failed" ]]; then
             echo "::error::Static analysis checks failed:$failed"
             exit 1
@@ -149,7 +165,7 @@ jobs:
     name: concurrency
     runs-on: ubuntu-26.04
     env:
-      DOCKER_IMAGE: shuwariafrica/el10-jdk:21
+      DOCKER_IMAGE: shuwariafrica/el10-jdk:25
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -162,12 +178,12 @@ jobs:
       - name: "Run concurrency-invariant suites"
         run: timeout -k 30s 25m ./project/scripts/run-sbt.sh -batch "emile-stress/testOnly *"
 
-  publish:
-    name: "publish / artefacts"
+  publish_snapshot:
+    name: "publish / snapshot"
     needs: [ test_native, static-analysis, stress ]
-    if: github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main')
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-26.04
-    container: shuwariafrica/el10-jdk:21@sha256:06f9ac141b63cd2205a19437b37ba0ee38d92709eddbbf18e954a2cba53ea8cd
+    container: shuwariafrica/el10-jdk:25@sha256:8d89022ed9a9ad7984b35341c638a236e4037470f2bda3dd4faff8731d5c9e6c
     permissions:
       contents: read
     steps:
@@ -181,15 +197,61 @@ jobs:
         with:
           gpg_private_key: ${{ secrets.OSS_PUBLISH_USER_SIGNING_KEY }}
       - name: Set up Coursier cache
-        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         uses: coursier/cache-action@ee0650f98295f27a505e4bfd284c9bfaa913a465 # v9.0.1
-      - name: ${{ startsWith(github.ref, 'refs/tags/v') && 'Assemble Release' || 'Publish Snapshots' }}
+      # A snapshot is published from this target alone: it goes straight to central-snapshots, where a
+      # single classifier is what consumers of a snapshot expect.
+      - name: Publish Snapshots
         run: timeout -k 30s 30m sbt --server -batch publishSigned
         env:
           SONATYPE_USERNAME: ${{ secrets.OSS_PUBLISH_USER }}
           SONATYPE_PASSWORD: ${{ secrets.OSS_PUBLISH_USER_PASSPHRASE }}
-      - name: Maven Central Release
-        if: startsWith(github.ref, 'refs/tags/v')
+
+  central_release:
+    name: "publish / central"
+    needs: [ test_native, static-analysis, stress ]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-26.04
+    container: shuwariafrica/el10-jdk:25@sha256:8d89022ed9a9ad7984b35341c638a236e4037470f2bda3dd4faff8731d5c9e6c
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # Merge every target's staged tree into the one Sonatype staging directory sonaRelease uploads.
+      - name: Collect staged artefacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: target/sona-staging
+          pattern: staging-*
+          merge-multiple: true
+      - name: Verify staging populated
+        run: |
+          if [[ -z "$(ls -A target/sona-staging 2>/dev/null)" ]]; then
+            echo "::error::no staged artefacts were collected"
+            exit 1
+          fi
+          find target/sona-staging -name '*.jar' | sort
+      - name: Import signing key
+        uses: crazy-max/ghaction-import-gpg@2dc316deee8e90f13e1a351ab510b4d5bc0c82cd # v7.0.0
+        with:
+          gpg_private_key: ${{ secrets.OSS_PUBLISH_USER_SIGNING_KEY }}
+          trust_level: 5
+      - name: Sign and checksum staged artefacts
+        run: |
+          set -euo pipefail
+          # Sign artefacts, never the checksums or signatures themselves.
+          find target/sona-staging -type f \
+            \! -name '*.asc' \! -name '*.md5' \! -name '*.sha1' \
+            -exec gpg --batch --yes --armor --detach-sign {} \;
+          # Checksum every deployed file, the freshly-created .asc included.
+          find target/sona-staging -type f \! -name '*.md5' \! -name '*.sha1' | while IFS= read -r file; do
+            md5sum "$file" | cut -d ' ' -f1 > "$file.md5"
+            sha1sum "$file" | cut -d ' ' -f1 > "$file.sha1"
+          done
+      - name: Maven Central release
         run: timeout -k 30s 90m sbt --server -batch sonaRelease
         env:
           SONATYPE_USERNAME: ${{ secrets.OSS_PUBLISH_USER }}
@@ -197,7 +259,7 @@ jobs:
 
   release:
     name: "publish / release"
-    needs: publish
+    needs: central_release
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-26.04
     timeout-minutes: 10
@@ -226,7 +288,7 @@ jobs:
     name: "report / dependency-graph"
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-26.04
-    container: shuwariafrica/el10-jdk:21@sha256:06f9ac141b63cd2205a19437b37ba0ee38d92709eddbbf18e954a2cba53ea8cd
+    container: shuwariafrica/el10-jdk:25@sha256:8d89022ed9a9ad7984b35341c638a236e4037470f2bda3dd4faff8731d5c9e6c
     timeout-minutes: 20
     permissions:
       contents: write

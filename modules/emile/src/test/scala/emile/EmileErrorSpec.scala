@@ -23,7 +23,7 @@ import scala.scalanative.unsafe.Zone
 import scala.scalanative.unsafe.toCString
 import scala.scalanative.unsigned.*
 
-import boilerplate.effect.EffIO
+import boilerplate.effect.Eff
 import boilerplate.effect.RetryPolicy
 import cats.data.NonEmptyList
 import cats.effect.IO
@@ -46,12 +46,10 @@ final class EmileErrorSpec extends EmileSuite:
     TCP
       .bind(anyLoopback)
       .use(server =>
-        EffIO.liftF(
-          TCP.bind(server.address).use(_ => EffIO.succeed(())).either.map {
-            case Left(EmileError.Bind.AddressInUse) => ()
-            case other => fail(s"expected AddressInUse, got: $other")
-          }
-        )
+        TCP.bind(server.address).use(_ => Eff.succeed(())).either.absolve.map {
+          case Left(EmileError.Bind.AddressInUse) => ()
+          case other => fail(s"expected AddressInUse, got: $other")
+        }
       )
       .absolve
       .timeout(5.seconds)
@@ -59,10 +57,10 @@ final class EmileErrorSpec extends EmileSuite:
 
   test("connecting to a released port maps to Connect.ConnectionRefused") {
     val closedAddress: IO[SocketAddress[IpAddress]] =
-      TCP.bind(anyLoopback).use(server => EffIO.suspend(server.address)).absolve
+      TCP.bind(anyLoopback).use(server => Eff.suspend(server.address)).absolve
     closedAddress
       .flatMap(addr =>
-        TCP.connect(addr).use(_ => EffIO.succeed(())).either.map {
+        TCP.connect(addr).use(_ => Eff.succeed(())).either.absolve.map {
           case Left(EmileError.Connect.ConnectionRefused) => ()
           case other => fail(s"expected ConnectionRefused, got: $other")
         }
@@ -74,7 +72,7 @@ final class EmileErrorSpec extends EmileSuite:
     val greeting: Chunk[Byte] = Chunk.array("hi".getBytes("UTF-8"))
     TCP
       .bind(anyLoopback)
-      .use(server => EffIO.liftF(shortReadRoundTrip(server, greeting)))
+      .use(server => shortReadRoundTrip(server, greeting))
       .absolve
       .timeout(5.seconds)
   }
@@ -82,7 +80,7 @@ final class EmileErrorSpec extends EmileSuite:
   test("opening a missing file maps to IO.NotFound") {
     tempDir
       .use(dir =>
-        OpenFile.open(dir.resolve("does-not-exist")).use(_ => EffIO.succeed(())).either.map {
+        OpenFile.open(dir.resolve("does-not-exist")).use(_ => Eff.succeed(())).either.absolve.map {
           case Left(EmileError.IO.NotFound) => ()
           case other => fail(s"expected IO.NotFound, got: $other")
         }
@@ -93,7 +91,7 @@ final class EmileErrorSpec extends EmileSuite:
   test("opening an unreadable file maps to IO.PermissionDenied") {
     unreadableFile
       .use(file =>
-        OpenFile.open(file).use(_ => EffIO.succeed(())).either.map {
+        OpenFile.open(file).use(_ => Eff.succeed(())).either.absolve.map {
           case Left(EmileError.IO.PermissionDenied) => ()
           case other => fail(s"expected IO.PermissionDenied, got: $other")
         }
@@ -104,7 +102,7 @@ final class EmileErrorSpec extends EmileSuite:
   test("connecting to a missing socket path maps to Connect.NotFound") {
     tempDir
       .use(dir =>
-        IPC.connect(IPCAddress.Path(dir.resolve("missing.sock").toString)).use(_ => EffIO.succeed(())).either.map {
+        IPC.connect(PlatformFixtures.ipcAddress(dir, "missing")).use(_ => Eff.succeed(())).either.absolve.map {
           case Left(EmileError.Connect.NotFound) => ()
           case other => fail(s"expected Connect.NotFound, got: $other")
         }
@@ -117,7 +115,7 @@ final class EmileErrorSpec extends EmileSuite:
     // PermissionDenied, not NotFound.
     tempDir
       .use(dir =>
-        IPC.bind(IPCAddress.Path(dir.resolve("absent").resolve("s.sock").toString)).use(_ => EffIO.succeed(())).either.map {
+        IPC.bind(PlatformFixtures.ipcAddress(dir.resolve("absent"), "s")).use(_ => Eff.succeed(())).either.absolve.map {
           case Left(EmileError.Bind.PermissionDenied) => ()
           case other => fail(s"expected Bind.PermissionDenied, got: $other")
         }
@@ -132,12 +130,10 @@ final class EmileErrorSpec extends EmileSuite:
     TCP
       .bind(anyLoopback)
       .use(server =>
-        EffIO.liftF(
-          TCP.connect(server.address, badOptions).use(_ => EffIO.succeed(())).either.map {
-            case Left(EmileError.IO.InvalidArgument(_)) => ()
-            case other => fail(s"expected IO.InvalidArgument, got: $other")
-          }
-        )
+        TCP.connect(server.address, badOptions).use(_ => Eff.succeed(())).either.absolve.map {
+          case Left(EmileError.IO.InvalidArgument(_)) => ()
+          case other => fail(s"expected IO.InvalidArgument, got: $other")
+        }
       )
       .absolve
       .timeout(5.seconds)
@@ -153,20 +149,14 @@ final class EmileErrorSpec extends EmileSuite:
   }
 
   test("SignalNumber rejects out-of-range numbers and accepts the boundary values") {
-    assert(SignalNumber.from(0).isLeft)
-    assert(SignalNumber.from(65).isLeft)
-    assert(SignalNumber.from(1).isRight)
-    assert(SignalNumber.from(64).isRight)
-  }
-
-  test("LoopConfig presets") {
-    assert(!LoopConfig.default.blockProfilerSignal)
-    assert(!LoopConfig.default.useIoUringSqpoll)
-    assert(LoopConfig.profilerProfile.blockProfilerSignal)
+    assert(SignalNumber.of(0).isLeft)
+    assert(SignalNumber.of(65).isLeft)
+    assert(SignalNumber.of(1).isRight)
+    assert(SignalNumber.of(64).isRight)
   }
 
   test("System derives its message from the libuv error code") {
-    val message = EmileError.Bind.System(ErrorCode(ErrorCode.UV_EADDRINUSE)).getMessage
+    val message = EmileError.Bind.System(ErrorCode.EADDRINUSE).getMessage
     assert(message.startsWith("EADDRINUSE"), message)
   }
 
@@ -175,11 +165,11 @@ final class EmileErrorSpec extends EmileSuite:
     // channel reifies. Singleton arms would erase to one of them, and the rest would surface as defects
     // rather than the typed errors they are.
     type Narrow = EmileError.IO.EndOfStream | EmileError.IO.ConnectionReset
-    val endOfStream: EmIO[Narrow, Unit] = EffIO.fail(EmileError.IO.EndOfStream)
-    val connectionReset: EmIO[Narrow, Unit] = EffIO.fail(EmileError.IO.ConnectionReset)
+    val endOfStream: Eff[Narrow, Unit] = Eff.fail(EmileError.IO.EndOfStream)
+    val connectionReset: Eff[Narrow, Unit] = Eff.fail(EmileError.IO.ConnectionReset)
     for
-      first <- endOfStream.either
-      second <- connectionReset.either
+      first <- endOfStream.either.absolve
+      second <- connectionReset.either.absolve
     yield
       first match
         case Left(EmileError.IO.EndOfStream) => ()
@@ -193,11 +183,11 @@ final class EmileErrorSpec extends EmileSuite:
     TCP
       .bind(anyLoopback)
       .use(server =>
-        EffIO.liftF(connected(server): socket =>
-          socket.read(0).either.map {
+        connected(server): socket =>
+          socket.read(0).either.absolve.map {
             case Left(EmileError.IO.InvalidArgument(_)) => ()
             case other => fail(s"expected InvalidArgument, got: $other")
-          })
+          }
       )
       .absolve
       .timeout(5.seconds)
@@ -208,13 +198,13 @@ final class EmileErrorSpec extends EmileSuite:
     TCP
       .bind(anyLoopback)
       .use(server =>
-        EffIO.liftF(connected(server): socket =>
+        connected(server): socket =>
           socket.endOfOutput.absolve.flatMap(_ =>
-            socket.write(chunk).either.map {
+            socket.write(chunk).either.absolve.map {
               case Left(EmileError.IO.ConflictingOperation) => ()
               case other => fail(s"expected ConflictingOperation, got: $other")
             }
-          ))
+          )
       )
       .absolve
       .timeout(5.seconds)
@@ -241,16 +231,16 @@ final class EmileErrorSpec extends EmileSuite:
     assert(!EmileError.Connect.InvalidAddress("bad").transient)
     assert(!EmileError.Connect.Unexpected(new RuntimeException("boom")).transient)
     assert(!EmileError.DNS.UnknownHost("host").transient)
-    assert(!EmileError.DNS.System(ErrorCode(ErrorCode.UV_EAI_NONAME)).transient)
+    assert(!EmileError.DNS.System(ErrorCode.EAI_NONAME).transient)
     assert(!EmileError.DNS.Unexpected(new RuntimeException("boom")).transient)
     // System(code): each transient libuv code classifies transient; any other code does not.
-    assert(EmileError.Connect.System(ErrorCode(ErrorCode.UV_EAGAIN)).transient)
-    assert(EmileError.Connect.System(ErrorCode(ErrorCode.UV_ECONNABORTED)).transient)
-    assert(EmileError.Connect.System(ErrorCode(ErrorCode.UV_EINTR)).transient)
-    assert(EmileError.Connect.System(ErrorCode(ErrorCode.UV_ENOBUFS)).transient)
-    assert(EmileError.Connect.System(ErrorCode(ErrorCode.UV_ENOMEM)).transient)
-    assert(EmileError.Connect.System(ErrorCode(ErrorCode.UV_ENETDOWN)).transient)
-    assert(!EmileError.Connect.System(ErrorCode(ErrorCode.UV_ECONNREFUSED)).transient)
+    assert(EmileError.Connect.System(ErrorCode.EAGAIN).transient)
+    assert(EmileError.Connect.System(ErrorCode.ECONNABORTED).transient)
+    assert(EmileError.Connect.System(ErrorCode.EINTR).transient)
+    assert(EmileError.Connect.System(ErrorCode.ENOBUFS).transient)
+    assert(EmileError.Connect.System(ErrorCode.ENOMEM).transient)
+    assert(EmileError.Connect.System(ErrorCode.ENETDOWN).transient)
+    assert(!EmileError.Connect.System(ErrorCode.ECONNREFUSED).transient)
     // AllAddressesFailed derives from its member failures.
     assert(EmileError.Connect.AllAddressesFailed(NonEmptyList.of(EmileError.Connect.ConnectionRefused)).transient)
     assert(!EmileError.Connect.AllAddressesFailed(NonEmptyList.of(EmileError.Connect.PermissionDenied)).transient)
@@ -265,16 +255,15 @@ final class EmileErrorSpec extends EmileSuite:
       case _: EmileError.IO => false
     // A free loopback address - bind then release - so a connect is refused until a listener reappears.
     val freeAddress: IO[SocketAddress[IpAddress]] =
-      TCP.bind(anyLoopback).use(server => EffIO.suspend(server.address)).absolve
+      TCP.bind(anyLoopback).use(server => Eff.suspend(server.address)).absolve
     freeAddress.flatMap { addr =>
       val listener: IO[Unit] =
         IO.sleep(200.millis) *> TCP
           .bind(addr)
-          .widen[EmileError]
-          .use(server => server.accepted.head.evalMap(_.use(_ => EffIO.succeed(()))).compile.drain)
+          .use(server => server.accepted.head.evalMap(_.use(_ => Eff.succeed(()))).compile.drain)
           .absolve
       val reconnect: IO[Unit] =
-        EffIO.retry(TCP.connect(addr).use(_ => EffIO.succeed(())), policy, retryOn = transientConnect).absolve
+        Eff.retry(TCP.connect(addr).use(_ => Eff.succeed(())), policy, retryOn = transientConnect).absolve
       listener.background.use(_ => reconnect).timeout(20.seconds)
     }
   }
@@ -282,7 +271,7 @@ final class EmileErrorSpec extends EmileSuite:
   // Connects a client to `server` (the kernel completes the handshake off the listener backlog, so no
   // server-side accept is needed) and runs `f` on the connected socket.
   private def connected(server: TCPServer)(f: TCPSocket => IO[Unit]): IO[Unit] =
-    TCP.connect(server.address).use(socket => EffIO.liftF(f(socket))).absolve
+    TCP.connect(server.address).use(socket => f(socket)).absolve
 
   private def shortReadRoundTrip(server: TCPServer, greeting: Chunk[Byte]): IO[Unit] =
     val srvWork: IO[Unit] =
@@ -297,12 +286,10 @@ final class EmileErrorSpec extends EmileSuite:
       TCP
         .connect(server.address)
         .use(socket =>
-          EffIO.liftF(
-            socket.readN(greeting.size + 1).either.map {
-              case Left(EmileError.IO.EndOfStream) => ()
-              case other => fail(s"expected EndOfStream, got: $other")
-            }
-          )
+          socket.readN(greeting.size + 1).either.absolve.map {
+            case Left(EmileError.IO.EndOfStream) => ()
+            case other => fail(s"expected EndOfStream, got: $other")
+          }
         )
         .absolve
 

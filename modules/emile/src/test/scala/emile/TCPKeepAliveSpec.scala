@@ -17,14 +17,14 @@ package emile
 
 import scala.concurrent.duration.*
 
-import boilerplate.effect.EffIO
+import boilerplate.effect.Eff
 import cats.effect.IO
 import com.comcast.ip4s.IpAddress
 import com.comcast.ip4s.Ipv4Address
 import com.comcast.ip4s.Port
 import com.comcast.ip4s.SocketAddress
 
-// Covers [[Socket.setKeepAlive]] - the keep-alive value guard, applied on a live connected socket.
+// Covers `Socket.setKeepAlive` - the keep-alive value guard, applied on a live connected socket.
 final class TCPKeepAliveSpec extends EmileSuite:
 
   private val anyLoopback: SocketAddress[IpAddress] =
@@ -33,9 +33,9 @@ final class TCPKeepAliveSpec extends EmileSuite:
   test("keep-alive with valid windows is applied, and None disables it") {
     withConnected { socket =>
       for
-        enabled <- socket.setKeepAlive(Some(TCPKeepAlive(1.second, 1.second, 1))).either
+        enabled <- socket.setKeepAlive(Some(TCPKeepAlive(1.second, 1.second, 1))).either.absolve
         _ <- IO(assert(enabled.isRight, s"enabling keep-alive failed: $enabled"))
-        disabled <- socket.setKeepAlive(None).either
+        disabled <- socket.setKeepAlive(None).either.absolve
         _ <- IO(assert(disabled.isRight, s"disabling keep-alive failed: $disabled"))
       yield ()
     }
@@ -44,16 +44,16 @@ final class TCPKeepAliveSpec extends EmileSuite:
   test("a sub-second idle or interval is rejected before it rounds to zero") {
     withConnected { socket =>
       for
-        idle <- socket.setKeepAlive(Some(TCPKeepAlive(500.millis, 1.second, 5))).either
+        idle <- socket.setKeepAlive(Some(TCPKeepAlive(500.millis, 1.second, 5))).either.absolve
         _ <- IO(assertInvalid(idle))
-        interval <- socket.setKeepAlive(Some(TCPKeepAlive(1.second, 900.millis, 5))).either
+        interval <- socket.setKeepAlive(Some(TCPKeepAlive(1.second, 900.millis, 5))).either.absolve
         _ <- IO(assertInvalid(interval))
       yield ()
     }
   }
 
   test("a non-positive probe count is rejected") {
-    withConnected(socket => socket.setKeepAlive(Some(TCPKeepAlive(1.second, 1.second, 0))).either.map(assertInvalid))
+    withConnected(socket => socket.setKeepAlive(Some(TCPKeepAlive(1.second, 1.second, 0))).either.absolve.map(assertInvalid))
   }
 
   private def assertInvalid(result: Either[EmileError.IO, Unit]): Unit =
@@ -65,12 +65,11 @@ final class TCPKeepAliveSpec extends EmileSuite:
   private def withConnected(body: TCPSocket => IO[Unit]): IO[Unit] =
     TCP
       .bind(anyLoopback)
-      .widen[EmileError]
       .use { server =>
-        val hold: IO[Unit] = server.accepted.evalMap(_.use(_ => EffIO.liftF(IO.never[Unit]))).compile.drain.absolve
+        val hold: IO[Unit] = server.accepted.evalMap(_.use(_ => IO.never[Unit])).compile.drain.absolve
         val client: IO[Unit] =
-          TCP.connect(server.address).widen[EmileError].use(socket => EffIO.liftF(body(socket))).absolve
-        EffIO.liftF(hold.background.surround(client))
+          TCP.connect(server.address).use(socket => body(socket)).absolve
+        hold.background.surround(client)
       }
       .absolve
       .timeout(5.seconds)

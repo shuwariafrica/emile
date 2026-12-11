@@ -15,18 +15,17 @@
  */
 package emile.compress
 
-import scala.util.control.NoStackTrace
+import boilerplate.TypedError
 
-/** Sealed root of every typed error the compression codecs surface. It extends `Exception` so the
-  * value an [[emile.EmIO EmIO]] channel carries into cats-effect's `Throwable` channel is the error
-  * itself, still recoverable and matchable; `getMessage` is derived per case.
+/** Sealed root of every typed error the compression codecs surface. It extends
+  * `boilerplate.TypedError`, so the value a `boilerplate.effect.Eff` channel carries into
+  * cats-effect's `Throwable` channel is the error itself, still recoverable and matchable, and
+  * carries no stack trace; `getMessage` is derived per case.
   *
   * The named cases live in [[CompressError$ CompressError]].
   */
 @scala.annotation.internal.sharable
-sealed abstract class CompressError(message: String, cause: Option[Throwable])
-    extends Exception(message, cause.orNull[Throwable | Null])
-    with NoStackTrace derives CanEqual
+sealed abstract class CompressError(message: String, cause: Option[Throwable]) extends TypedError(message, cause)
 
 /** The [[CompressError]] cases: [[CompressError.Malformed Malformed]] (a corrupt or unsupported
   * stream, carrying the codec's own error text), [[CompressError.Truncated Truncated]] (input ended
@@ -40,8 +39,7 @@ sealed abstract class CompressError(message: String, cause: Option[Throwable])
   */
 object CompressError:
 
-  // Payload-free cases use the class-plus-case-object shape: a union arm named by a bare singleton
-  // type mis-erases (scala/scala3#22950), so type positions must name a class until that is fixed.
+  // Payload-free cases use the class-plus-case-object shape, for the reasons EmileError states.
 
   /** A corrupt, incomplete-per-format, or unsupported compressed stream; `detail` carries the
     * codec's own error text.
@@ -63,9 +61,8 @@ object CompressError:
     override def getMessage: String = s"Unexpected compression failure: ${cause.getMessage}"
 
   object Unexpected:
-    def apply(cause: Throwable): CompressError = cause match
-      case e: CompressError => e
-      case t => new Unexpected(t)
+    def apply(cause: Throwable): CompressError =
+      TypedError.idempotent[CompressError, Unexpected](cause)(new Unexpected(_))
 
     def unapply(u: Unexpected): Some[Throwable] = Some(u.cause)
 end CompressError

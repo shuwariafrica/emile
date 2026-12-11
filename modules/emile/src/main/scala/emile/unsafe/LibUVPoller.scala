@@ -16,9 +16,11 @@
 package emile.unsafe
 
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicInteger
+import scala.annotation.tailrec
 import scala.collection.concurrent.TrieMap
+import scala.scalanative.libc.stdatomic
 import scala.scalanative.libc.stdlib
-import scala.scalanative.posix.signal
 import scala.scalanative.runtime.Intrinsics
 import scala.scalanative.runtime.fromRawPtr
 import scala.scalanative.runtime.toRawPtr
@@ -31,61 +33,61 @@ import emile.EmileError
 import emile.ErrorCode
 import emile.LoopConfig
 
-/** The per-worker libuv event loop: a `uv_loop_t`, the cross-thread interrupt and task-submission
-  * `uv_async_t`s, and the `uv_timer_t` that bounds a timed [[poll]]. One instance backs each
-  * cats-effect worker; the libuv C callbacks live in [[LibUVPoller$ LibUVPoller]].
-  */
-// libuv-loop FFI: poller-state vars, C-loop drain/pump while-loops, poll's early returns, null
-// handle/thread sentinels, init-failure throws, callback-recovery asInstanceOf - no
-// allocation-free idiomatic alternative.
+// The per-worker libuv event loop: a `uv_loop_t` and the cross-thread wake and task-submission
+// `uv_async_t`s. One instance backs each cats-effect worker; the libuv C callbacks live in
+// `LibUVPoller`.
+// libuv-loop FFI: poller-state vars, C-loop drain/pump while-loops, null handle/thread sentinels,
+// init-failure throws, callback-recovery asInstanceOf - no allocation-free idiomatic alternative.
 // scalafix:off DisableSyntax
-final private[emile] class LibUVPoller(val config: LoopConfig):
+final private[emile] class LibUVPoller(val config: LoopConfig, drives: LibUVPoller => Boolean):
 
-  /** The `uv_loop_t` - `calloc`'d at `uv_loop_size()`, `uv_loop_init`'d, then tuned by [[config]]
-    * through `uv_loop_configure`. Every step is checked and throws on failure, so a
-    * half-initialised poller is never handed back.
-    */
+  // The `uv_loop_t` - `calloc`'d at `uv_loop_size()`, `uv_loop_init`'d, then tuned by `config`. Every step is
+  // checked and throws on failure, so a half-initialised poller is never handed back.
   val loop: Ptr[Byte] =
     val l = stdlib.calloc(1.toCSize, LibUV.uv_loop_size())
     if l == null then throw new OutOfMemoryError("emile: libuv loop allocation failed")
     checked(LibUV.uv_loop_init(l))
-    if config.blockProfilerSignal then checked(LibUV.uv_loop_configure(l, LibUV.UV_LOOP_BLOCK_SIGNAL, signal.SIGPROF))
-    if config.useIoUringSqpoll then checked(LibUV.uv_loop_configure(l, LibUV.UV_LOOP_USE_IO_URING_SQPOLL))
+    checked(LoopConfig.configure(config, l))
     l
 
-  @volatile private var ownerThread: Thread | Null = null
-
-  private val interruptAsync: Ptr[Byte] = checkedAlloc(LibUV.UV_ASYNC)
+  private val wakeAsync: Ptr[Byte] = checkedAlloc(LibUV.UV_ASYNC)
   private val taskAsync: Ptr[Byte] = checkedAlloc(LibUV.UV_ASYNC)
-  private val timeoutTimer: Ptr[Byte] = checkedAlloc(LibUV.UV_TIMER)
   private[unsafe] val taskQueue: ConcurrentLinkedQueue[Runnable] = new ConcurrentLinkedQueue()
 
-  /** GC-reachability anchor for holders stored via [[CallbackBridge]] in libuv handle / request
-    * `data` slots, keyed by the slot's pointer address. `castObjectToRawPtr` is a pure
-    * reinterpretation, and Scala Native's GC does not scan C-allocated memory; the anchor keeps
-    * each stored holder reachable for as long as the C-side raw pointer must remain valid.
-    */
+  // GC-reachability anchor for holders stored via `CallbackBridge` in libuv handle / request `data` slots,
+  // keyed by the slot's pointer address. `castObjectToRawPtr` is a pure reinterpretation, and Scala Native's
+  // GC does not scan C-allocated memory; the anchor keeps each stored holder reachable for as long as the
+  // C-side raw pointer must remain valid.
   private[unsafe] val anchors: TrieMap[Long, AnyRef] = new TrieMap[Long, AnyRef]()
 
   // Outstanding libuv requests keyed by address, maintained by CallbackBridge.storeReq / releaseReq, so
   // close() can uv_cancel any in-flight threadpool request and avoid a busy-spin / hang at shutdown.
   private[unsafe] val outstandingReqs: TrieMap[Long, Ptr[Byte]] = new TrieMap[Long, Ptr[Byte]]()
 
-  /** This loop's I/O operation counters, surfaced to cats-effect as its `PollerMetrics`. The emile
-    * operation sites update it on this loop thread; the metrics sampler reads it.
-    */
+  // This loop's I/O operation counters, surfaced to cats-effect as its `PollerMetrics`. The emile operation
+  // sites update it on this loop thread; the metrics sampler reads it.
   private[emile] val metrics: LibUVPollerMetrics = new LibUVPollerMetrics
 
-  @volatile private[unsafe] var interrupted: Boolean = false
   @volatile private[unsafe] var closed: Boolean = false
 
+  // Threads inside a cross-thread send. A sender raises the count before it reads `closed`, and
+  // close() sets `closed` before it reads the count, so a send close() did not wait for never
+  // starts: no wake reaches a handle close() has freed, and no runnable is queued behind its drain.
+  private val sending: AtomicInteger = new AtomicInteger(0)
+
+  // What close() stops before it closes the loop's handles: a sender that lives outside the
+  // runtime - a host thread posting to an Inbox - and would otherwise wake a handle close() has
+  // freed. Keyed by that handle's address; added and removed on the loop thread.
+  private val quiescers: TrieMap[Long, Runnable] = new TrieMap[Long, Runnable]()
+
+  def quiesceAtClose(handle: Ptr[Byte], stop: Runnable): Unit = quiescers.put(handle.toLong, stop): Unit
+
+  def quiesced(handle: Ptr[Byte]): Unit = quiescers.remove(handle.toLong): Unit
+
   // uv_*_init never writes handle->data, so storing `this` after init assumes no struct layout.
-  checked(LibUV.uv_async_init(loop, interruptAsync, LibUVPoller.interruptCb))
+  checked(LibUV.uv_async_init(loop, wakeAsync, LibUVPoller.wakeCb))
   checked(LibUV.uv_async_init(loop, taskAsync, LibUVPoller.taskDrainCb))
-  checked(LibUV.uv_timer_init(loop, timeoutTimer))
-  LibUV.uv_handle_set_data(interruptAsync, asRawData(this))
   LibUV.uv_handle_set_data(taskAsync, asRawData(this))
-  LibUV.uv_handle_set_data(timeoutTimer, asRawData(this))
 
   private def asRawData(self: AnyRef): Ptr[Byte] =
     fromRawPtr[Byte](Intrinsics.castObjectToRawPtr(self))
@@ -98,82 +100,94 @@ final private[emile] class LibUVPoller(val config: LoopConfig):
     if p == null then throw new OutOfMemoryError("emile: libuv handle allocation failed")
     else p
 
-  /** Whether the calling thread is the loop's current driver - the thread that most recently ran
-    * [[poll]] and has not since been retired into a cats-effect blocker. A retired, blocker-renamed
-    * thread reads as `false`, so the caller falls back to [[submit]] rather than racing the
-    * replacement driver's `uv_run`.
-    */
-  // The name check is how a blocker-retired worker's stale ownership is refused: prepareForBlocking
-  // hands the poller to a replacement thread and renames the retiree, but the fibre continues on it.
-  def isOwnerThread: Boolean =
-    val t = Thread.currentThread()
-    (ownerThread eq t) && !t.getName.contains("-blocker-")
+  // Whether the calling thread drives this loop now. The runtime hands a poller from a worker that
+  // enters a blocking region to its replacement, and only the runtime sees that hand-off, so the
+  // answer is its own - except once the loop is closed, which the thread that shut the pool down
+  // still owns by that account. False is always safe: the caller submits to the loop instead.
+  def isOwnerThread: Boolean = !closed && drives(this)
 
-  /** Enqueue a runnable for the loop thread and wake the loop; `false` if the poller has closed. */
+  // Enqueue a runnable for the loop thread and wake the loop; `false` if the poller has closed.
   def submit(r: Runnable): Boolean =
-    if closed then false
-    else
-      taskQueue.offer(r): Unit
-      LibUV.uv_async_send(taskAsync): Unit
-      true
+    sending.incrementAndGet(): Unit
+    try
+      val open = !closed
+      if open then
+        taskQueue.offer(r): Unit
+        // uv_async_send opens with an unordered read of the handle's pending flag (libuv
+        // async.c). Behind a lock-free enqueue that is a store followed by a load nothing orders,
+        // so a weakly ordered CPU may read the flag as still set after the loop has cleared it and
+        // before the loop can see the runnable: no wake is sent, and the runnable waits for the
+        // next one. The fence orders the two. Retire it when libuv orders that read.
+        stdatomic.atomic_thread_fence(stdatomic.memory_order.memory_order_seq_cst)
+        LibUV.uv_async_send(taskAsync): Unit
+      open
+    finally sending.decrementAndGet(): Unit
 
-  /** Remove a still-queued runnable - the cross-thread cancellation path. */
+  // Remove a still-queued runnable - the cross-thread cancellation path.
   def remove(r: Runnable): Boolean = taskQueue.remove(r)
 
-  /** Run one libuv loop iteration bounded by `nanos` (`0` non-blocking, `-1` block until an event),
-    * then return so the worker can resume fibres and re-poll.
-    */
+  // Whether the loop has callbacks for `dispatch` to run, waiting at most `nanos` for it to (`0`
+  // not at all, `-1` without limit). No callback runs here: the pool counts the worker as parked
+  // for the whole call, and it never looks for a parked worker's fibres on that worker's own queue.
   def poll(nanos: Long): PollResult =
-    // poll's caller is always the loop's current driver, so adopting it here re-heals ownership
-    // after cats-effect hands the poller to a replacement worker - see isOwnerThread.
-    val caller = Thread.currentThread()
-    if ownerThread ne caller then ownerThread = caller
-    if closed then return PollResult.Interrupted
-    if interrupted then
-      interrupted = false
-      return PollResult.Interrupted
+    if !closed && (nanos == 0L || await(nanos)) then PollResult.Complete
+    else PollResult.Interrupted
 
-    nanos match
-      case 0L => LibUV.uv_run(loop, LibUV.UV_RUN_NOWAIT): Unit
-      // No timer armed: uv__backend_timeout yields uv__next_timeout's empty-heap -1, uv__io_poll
-      // blocks, and a uv_async_send from interrupt() / submit() ends the iteration.
-      case -1L => LibUV.uv_run(loop, LibUV.UV_RUN_ONCE): Unit
-      case n if n > 0L =>
-        val ms = n / 1_000_000L
-        // libuv timer granularity is whole milliseconds; a sub-millisecond wait cannot be honoured
-        // by blocking, so poll non-blocking rather than over-sleep past `nanos`.
-        if ms <= 0L then LibUV.uv_run(loop, LibUV.UV_RUN_NOWAIT): Unit
-        else
-          LibUV.uv_timer_start(timeoutTimer, LibUVPoller.timeoutWakeCb, ms.toULong, 0.toULong): Unit
-          LibUV.uv_run(loop, LibUV.UV_RUN_ONCE): Unit
-          LibUV.uv_timer_stop(timeoutTimer): Unit
-      case _ => LibUV.uv_run(loop, LibUV.UV_RUN_NOWAIT): Unit
-    end match
+  // One pass of the loop, never waiting: every callback libuv has ready runs here, on a worker the
+  // pool counts as awake. libuv does not say whether a pass ran a callback, so every pass is
+  // reported as one that may have scheduled a fibre.
+  def dispatch(): Boolean =
+    if closed then false
+    else
+      LibUV.uv_run(loop, LibUV.UV_RUN_NOWAIT): Unit
+      true
 
-    // One uv_run iteration drains every ready event, so a non-interrupted result is always
-    // Complete; Incomplete (re-poll for more events) never applies to a libuv backend.
-    if interrupted then
-      interrupted = false
-      PollResult.Interrupted
-    else PollResult.Complete
-  end poll
+  // Waits for the loop to have work, at most `nanos` (`-1` without limit), and answers whether it
+  // has. libuv says when waiting is sound: uv_backend_timeout answers 0 while the loop holds work
+  // its descriptor would not show - a pending or closing callback, a due timer, a registration
+  // its backend has not been told of - and otherwise the milliseconds to its next timer, measured
+  // from a clock that is stale by however long the worker ran fibres unless it is updated first.
+  // A wait that ends with nothing to run is asked again until the limit has passed: a signal can
+  // cut one short, and libuv's millisecond clock can trail the clock the wait ran on, so the
+  // timer that bounded a wait is not always due by libuv's account when the wait returns.
+  private def await(nanos: Long): Boolean =
+    if nanos < 0L then awaitFrom(0L, -1L, -1L) else awaitFrom(System.nanoTime(), nanos, nanos)
 
-  /** Whether the loop still has active handles or requests and should be polled again. */
+  // `limit` nanoseconds from `started` (negative: no limit), of which `left` remain.
+  @tailrec private def awaitFrom(started: Long, limit: Long, left: Long): Boolean =
+    LibUV.uv_update_time(loop)
+    val next = LibUV.uv_backend_timeout(loop)
+    if next == 0 || LoopWait.ready(loop, config, earlier(left, next)) then true
+    else if limit < 0L then awaitFrom(started, limit, left)
+    else
+      val rest = limit - (System.nanoTime() - started)
+      if rest > 0L then awaitFrom(started, limit, rest) else false
+
+  private def earlier(nanos: Long, nextMillis: Int): Long =
+    if nextMillis < 0 then nanos
+    else
+      val timer = nextMillis.toLong * 1_000_000L
+      if nanos < 0L then timer else math.min(nanos, timer)
+
+  // Whether the loop still has active handles or requests and should be polled again.
   def needsPoll: Boolean = !closed && LibUV.uv_loop_alive(loop) != 0
 
-  /** Mark the poller interrupted and wake the loop - the cross-thread interrupt path. */
+  // Ends a wait in `poll` from another thread. The wake is an event like any other, which the
+  // pass that follows consumes; one sent before the wait began ends it at once.
   def interrupt(): Unit =
-    if !closed then
-      interrupted = true
-      LibUV.uv_async_send(interruptAsync): Unit
+    sending.incrementAndGet(): Unit
+    try if !closed then LibUV.uv_async_send(wakeAsync): Unit
+    finally sending.decrementAndGet(): Unit
 
-  /** Close the poller at runtime shutdown: drop queued tasks, `uv_close` every handle still on the
-    * loop, pump the loop until the close callbacks fire, then close and free the loop.
-    */
+  // Close the poller at runtime shutdown: drop queued tasks, `uv_close` every handle still on the loop, pump
+  // the loop until the close callbacks fire, then close and free the loop.
   def close(): Unit =
     closed = true
-    // Drop queued tasks unrun: close() runs only at shutdown, after every fibre is cancelled, so a
-    // remaining task's awaiting IO.async is already gone.
+    // A sender holds the count across one enqueue and one send, so this wait is short.
+    while sending.get() != 0 do Thread.onSpinWait()
+    quiescers.values.foreach(stop => stop.run())
+    // Drop queued tasks unrun: close() runs only at shutdown, which cancels no fibre but leaves
+    // none a runtime to resume on, so a remaining task's awaiting fibre is abandoned either way.
     while taskQueue.poll() != null do ()
     // Cancel outstanding threadpool requests directly: close() drives the loop itself and cannot route
     // through onOwner, and a cancelled request's callback fires promptly so the blocking drain below
@@ -181,18 +195,19 @@ final private[emile] class LibUVPoller(val config: LoopConfig):
     // by the uv_walk handle close instead.
     outstandingReqs.values.foreach(req => LibUV.uv_cancel(req): Unit)
     LibUV.uv_walk(loop, LibUVPoller.closeWalkCb, loop)
-    // Blocking ONCE drain, not a NOWAIT 100% spin: each iteration parks until an event. Shutdown
-    // latency is bounded by the slowest still-uncancelable in-flight request.
-    while LibUV.uv_loop_alive(loop) != 0 do LibUV.uv_run(loop, LibUV.UV_RUN_ONCE): Unit
+    // Each iteration waits for work before its pass, so the drain does not spin. Shutdown latency
+    // is bounded by the slowest in-flight request that cannot be cancelled.
+    while LibUV.uv_loop_alive(loop) != 0 do
+      await(-1L): Unit
+      LibUV.uv_run(loop, LibUV.UV_RUN_NOWAIT): Unit
     LibUV.uv_loop_close(loop): Unit
     stdlib.free(loop)
   end close
 
 end LibUVPoller
 
-/** The libuv C callbacks for [[LibUVPoller]]. Each is an object-scope `val` capturing no instance,
-  * as a `CFuncPtr` must; the owning poller is recovered from the handle's `data` slot.
-  */
+// The libuv C callbacks for `LibUVPoller`. Each is an object-scope `val` capturing no instance, as a
+// `CFuncPtr` must; the owning poller is recovered from the handle's `data` slot.
 private[emile] object LibUVPoller:
 
   private inline def pollerOf(handle: Ptr[Byte]): LibUVPoller =
@@ -209,11 +224,8 @@ private[emile] object LibUVPoller:
       catch case _: Throwable => ()
       r = poller.taskQueue.poll()
 
-  // Empty by design: the uv_async_send wakes the loop; the interrupted flag is read by the next poll.
-  private val interruptCb: LibUV.AsyncCB = (_: Ptr[Byte]) => ()
-
-  // Empty by design: firing wakes the loop when a timed poll's deadline expires.
-  private val timeoutWakeCb: LibUV.TimerCB = (_: Ptr[Byte]) => ()
+  // Empty by design: the send makes the loop's descriptor readable, which is all a wake is for.
+  private val wakeCb: LibUV.AsyncCB = (_: Ptr[Byte]) => ()
 
   // uv_walk callback for close: closes every handle that is not already closing.
   private val closeWalkCb: LibUV.WalkCB = (handle: Ptr[Byte], _: Ptr[Byte]) =>

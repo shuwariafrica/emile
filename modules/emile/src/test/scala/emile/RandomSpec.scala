@@ -47,7 +47,7 @@ final class RandomSpec extends EmileSuite:
   }
 
   test("a negative byte count is rejected before reaching libuv") {
-    Random.bytes(-1).either.map {
+    Random.bytes(-1).either.absolve.map {
       case Left(_: EmileError.IO.InvalidArgument) => ()
       case other => fail(s"expected InvalidArgument, got: $other")
     }

@@ -25,7 +25,7 @@ import scala.scalanative.unsafe.*
 import scala.scalanative.unsigned.*
 
 import boilerplate.Slice
-import boilerplate.effect.EffIO
+import boilerplate.effect.Eff
 import cats.effect.IO
 import cats.effect.Resource
 
@@ -58,8 +58,9 @@ final class TtySpec extends EmileSuite:
     fileResource.use { fileFd =>
       Tty
         .open(fileFd)
-        .use(_ => EffIO.succeed(()))
+        .use(_ => Eff.succeed(()))
         .either
+        .absolve
         .map {
           case Left(EmileError.IO.InvalidArgument(_)) => ()
           case other => fail(s"expected InvalidArgument, got: $other")
@@ -76,9 +77,9 @@ final class TtySpec extends EmileSuite:
             .open(sec)
             .use { tty =>
               for
-                original <- EffIO.liftF(IO(captureTermios(inspect)))
-                duringRaw <- tty.raw.use(_ => EffIO.liftF(IO(captureTermios(inspect))))
-                restored <- EffIO.liftF(IO(captureTermios(inspect)))
+                original <- IO(captureTermios(inspect))
+                duringRaw <- tty.raw.use(_ => IO(captureTermios(inspect))).absolve
+                restored <- IO(captureTermios(inspect))
               yield
                 assert(!duringRaw.sameElements(original), "raw mode changes the terminal attributes")
                 assert(restored.sameElements(original), "release restores the original attributes")
@@ -98,15 +99,15 @@ final class TtySpec extends EmileSuite:
             .open(sec)
             .use { tty =>
               for
-                original <- EffIO.liftF(IO(captureTermios(inspect)))
+                original <- IO(captureTermios(inspect))
                 _ <- tty.raw.use { _ =>
-                       EffIO.liftF(IO {
+                       IO {
                          assert(!captureTermios(inspect).sameElements(original), "raw mode is in force")
                          // The shutdown hook's body, run while the raw window is open, must restore the terminal.
                          TtyRawRestore.restoreOnHardExit()
                          assert(captureTermios(inspect).sameElements(original), "the hard-exit restore returns the original attributes")
-                       })
-                     }
+                       }
+                     }.absolve
               yield ()
             }
             .absolve
@@ -123,15 +124,15 @@ final class TtySpec extends EmileSuite:
           .open(sec)
           .use { tty =>
             tty.raw.use { _ =>
-              EffIO.liftF(
-                tty.raw
-                  .use(_ => EffIO.succeed(()))
-                  .either
-                  .map {
-                    case Left(EmileError.IO.ConflictingOperation) => ()
-                    case other => fail(s"expected ConflictingOperation, got: $other")
-                  }
-              )
+              tty.raw
+                .use(_ => Eff.succeed(()))
+                .either
+                .absolve
+                .map {
+                  case Left(EmileError.IO.ConflictingOperation) => ()
+                  case other => fail(s"expected ConflictingOperation, got: $other")
+                }
+
             }
           }
           .absolve
@@ -148,8 +149,8 @@ final class TtySpec extends EmileSuite:
           .use { tty =>
             for
               initial <- tty.size
-              _ <- EffIO.liftF(IO(setWinsize(pty.primary, 120, 40)))
-              updated <- tty.size
+              _ <- IO(setWinsize(pty.primary, 120, 40))
+              updated <- tty.size.absolve
             yield
               assertEquals(initial, WinSize(0, 0))
               assertEquals(updated, WinSize(120, 40))
@@ -169,7 +170,7 @@ final class TtySpec extends EmileSuite:
             val watch = tty.resizes.take(2).compile.toList.absolve
             // Once the stream has emitted the current size and subscribed for SIGWINCH, resize and raise it.
             val drive = IO.sleep(300.millis) *> IO(setWinsize(pty.primary, 132, 43)) *> IO(clib.raise(SIGWINCH): Unit)
-            EffIO.liftF(watch.both(drive).map((sizes, _) => assertEquals(sizes, List(WinSize(80, 24), WinSize(132, 43)))))
+            watch.both(drive).map((sizes, _) => assertEquals(sizes, List(WinSize(80, 24), WinSize(132, 43))))
           }
           .absolve
           .timeout(5.seconds)
@@ -186,7 +187,7 @@ final class TtySpec extends EmileSuite:
             tty.raw.use { _ =>
               for
                 _ <- tty.write(Slice.of("ping".getBytes("UTF-8"), 0, 4))
-                received <- EffIO.liftF(IO.blocking(readFrom(pty.primary, 4)))
+                received <- IO.blocking(readFrom(pty.primary, 4))
               yield assertEquals(received, "ping")
             }
           }
@@ -259,8 +260,8 @@ final class TtySpec extends EmileSuite:
 
   // The terminal attributes as an opaque byte snapshot: tcgetattr writes struct termios into an
   // over-allocated, zeroed buffer, so a byte comparison (raw differs from cooked, restore equals the
-  // original) needs no struct fields - and pulls in no posixlib termios C shim, whose c_ispeed /
-  // c_ospeed accessors do not link under musl.
+  // original) needs no struct fields - and pulls in no posixlib termios C shim, whose
+  // c_ispeed / c_ospeed accessors do not link under musl.
   private def captureTermios(fd: Int): Array[Byte] =
     val size = 256
     val buf = stackalloc[Byte](size)

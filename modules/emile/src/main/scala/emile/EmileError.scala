@@ -15,38 +15,35 @@
  */
 package emile
 
-import scala.util.control.NoStackTrace
-
+import boilerplate.TypedError
 import cats.data.NonEmptyList
 
 /** Sealed root of every typed error emile surfaces. The whole hierarchy - a sub-trait per failure
   * domain, each with its named cases - lives in [[EmileError$ EmileError]].
   *
-  * It extends `Exception` so the value `absolve` carries into cats-effect's `Throwable` channel is
-  * the error itself, still recoverable and matchable. `getMessage` is overridden per case for lazy
-  * derivation; the base constructor receives an empty-string placeholder.
+  * It extends `boilerplate.TypedError`, so the value `absolve` carries into cats-effect's
+  * `Throwable` channel is the error itself, still recoverable and matchable, and carries no stack
+  * trace. `getMessage` is overridden per case for lazy derivation; the base constructor receives an
+  * empty-string placeholder.
   */
 @scala.annotation.internal.sharable
-sealed abstract class EmileError(message: String, cause: Option[Throwable])
-    extends Exception(message, cause.orNull[Throwable | Null])
-    with NoStackTrace derives CanEqual
+sealed abstract class EmileError(message: String, cause: Option[Throwable]) extends TypedError(message, cause)
 
-/** The [[EmileError]] hierarchy - one sealed sub-trait per failure domain ([[EmileError.Bind
-  * Bind]], [[EmileError.Connect Connect]], [[EmileError.HostConnect HostConnect]],
-  * [[EmileError.IO IO]], [[EmileError.DNS DNS]], [[EmileError.Runtime Runtime]]). Each domain
-  * offers named cases for the common failures, a `System(code)` catch-all for any other libuv code,
-  * and an idempotent `Unexpected(cause)` wrapping a raw `Throwable` - an already-typed cause is
-  * returned unchanged.
+/** The [[EmileError]] hierarchy - one sealed sub-trait per failure domain (`Bind`, `Connect`,
+  * `HostConnect`, `IO`, `DNS`, `Runtime`). Each domain offers named cases for the common failures,
+  * a `System(code)` catch-all for any other libuv code, and an idempotent `Unexpected(cause)`
+  * wrapping a raw `Throwable` - an already-typed cause is returned unchanged.
   *
-  * Every case is a type as well as a value, so an [[EmIO]] channel narrows to the failures an
-  * operation can actually produce - `EmIO[IO.EndOfStream | IO.ConnectionReset, A]`.
+  * Every case is a type as well as a value, so a `boilerplate.effect.Eff` channel narrows to the
+  * failures an operation can actually produce - `Eff[IO.EndOfStream | IO.ConnectionReset, A]`.
   */
 object EmileError:
 
   // Payload-free cases are a sealed abstract class with the case object as its sole inhabitant, so
-  // type positions name a class. A union arm named by a singleton type mis-erases
-  // (scala/scala3#22950) - the TypeTest a typed channel reifies casts its payload to one arm's
-  // class, and a value of any other arm then fails its own test. The shape goes when that is fixed.
+  // a type position names the case without `.type`, and a consumer's own TypeTest over a union of
+  // them is sound: over singleton arms it casts its payload to one arm's class and fails every
+  // other (scala/scala3#22950). emile's own channels observe through ErrorTest, which tests a
+  // singleton by identity.
 
   /** Failures from `TCP.bind` and `IPC.bind`. */
   sealed trait Bind extends EmileError
@@ -73,9 +70,8 @@ object EmileError:
       override def getMessage: String = s"Unexpected bind failure: ${cause.getMessage}"
 
     object Unexpected:
-      def apply(cause: Throwable): Bind = cause match
-        case e: Bind => e
-        case t => new Unexpected(t)
+      def apply(cause: Throwable): Bind =
+        TypedError.idempotent[Bind, Unexpected](cause)(new Unexpected(_))
 
       def unapply(u: Unexpected): Some[Throwable] = Some(u.cause)
   end Bind
@@ -110,8 +106,8 @@ object EmileError:
     sealed abstract class TooManyOpenFiles private () extends EmileError("Too many open files", None) with Connect
     case object TooManyOpenFiles extends TooManyOpenFiles
 
-    /** A connect argument emile rejected before reaching libuv - for example an
-      * [[IPCAddress.Autobind]], which is bind-only.
+    /** A connect argument emile rejected before reaching libuv - for example an address form that
+      * only a bind accepts.
       */
     final case class InvalidAddress(detail: String) extends EmileError(s"Invalid address: $detail", None) with Connect
 
@@ -129,9 +125,8 @@ object EmileError:
       override def getMessage: String = s"Unexpected connect failure: ${cause.getMessage}"
 
     object Unexpected:
-      def apply(cause: Throwable): Connect = cause match
-        case e: Connect => e
-        case t => new Unexpected(t)
+      def apply(cause: Throwable): Connect =
+        TypedError.idempotent[Connect, Unexpected](cause)(new Unexpected(_))
 
       def unapply(u: Unexpected): Some[Throwable] = Some(u.cause)
   end Connect
@@ -186,14 +181,18 @@ object EmileError:
 
     /** A datagram exceeded the path MTU with fragmentation forbidden (`EMSGSIZE`) - the send would
       * fragment or exceed the link, and the Don't-Fragment policy rejected it locally before
-      * transmission. On a `UDPChannel` under `PmtudMode.Do` or `PmtudMode.Probe` this is the signal
-      * a DPLPMTUD probe loop branches on (RFC 9000 s14.2, RFC 8899 s3).
+      * transmission. On a batched datagram channel probing the path MTU, this is the signal a
+      * DPLPMTUD probe loop branches on (RFC 9000 s14.2, RFC 8899 s3).
       */
     sealed abstract class MessageTooLarge private () extends EmileError("Message too large", None) with IO
     case object MessageTooLarge extends MessageTooLarge
 
-    /** An operation attempted after the owning `Resource` released the socket, server, file, or
-      * watcher, or after an abortive `closeReset`.
+    /** The resource the operation names is gone - its `Resource` has released, or an abortive
+      * `closeReset` tore the connection down.
+      *
+      * It is equally how an operation ALREADY parked on a resource ends when that resource releases
+      * under it: a release completes every waiter with this, rather than leaving a fibre that
+      * outlived its scope waiting for an event that can no longer arrive.
       */
     sealed abstract class AlreadyClosed private () extends EmileError("Resource already closed", None) with IO
     case object AlreadyClosed extends AlreadyClosed
@@ -218,9 +217,8 @@ object EmileError:
       override def getMessage: String = s"Unexpected I/O failure: ${cause.getMessage}"
 
     object Unexpected:
-      def apply(cause: Throwable): IO = cause match
-        case e: IO => e
-        case t => new Unexpected(t)
+      def apply(cause: Throwable): IO =
+        TypedError.idempotent[IO, Unexpected](cause)(new Unexpected(_))
 
       def unapply(u: Unexpected): Some[Throwable] = Some(u.cause)
   end IO
@@ -250,9 +248,8 @@ object EmileError:
       override def getMessage: String = s"Unexpected spawn failure: ${cause.getMessage}"
 
     object Unexpected:
-      def apply(cause: Throwable): Spawn = cause match
-        case e: Spawn => e
-        case t => new Unexpected(t)
+      def apply(cause: Throwable): Spawn =
+        TypedError.idempotent[Spawn, Unexpected](cause)(new Unexpected(_))
 
       def unapply(u: Unexpected): Some[Throwable] = Some(u.cause)
   end Spawn
@@ -275,9 +272,8 @@ object EmileError:
       override def getMessage: String = s"Unexpected DNS failure: ${cause.getMessage}"
 
     object Unexpected:
-      def apply(cause: Throwable): DNS = cause match
-        case e: DNS => e
-        case t => new Unexpected(t)
+      def apply(cause: Throwable): DNS =
+        TypedError.idempotent[DNS, Unexpected](cause)(new Unexpected(_))
 
       def unapply(u: Unexpected): Some[Throwable] = Some(u.cause)
   end DNS
@@ -303,9 +299,8 @@ object EmileError:
       override def getMessage: String = s"Unexpected runtime failure: ${cause.getMessage}"
 
     object Unexpected:
-      def apply(cause: Throwable): Runtime = cause match
-        case e: Runtime => e
-        case t => new Unexpected(t)
+      def apply(cause: Throwable): Runtime =
+        TypedError.idempotent[Runtime, Unexpected](cause)(new Unexpected(_))
 
       def unapply(u: Unexpected): Some[Throwable] = Some(u.cause)
   end Runtime
@@ -314,7 +309,7 @@ object EmileError:
     * ephemeral network or resource condition (a busy peer, an unreachable network, ephemeral-port
     * exhaustion, fd pressure, a resolver's temporary failure), not a durable misconfiguration.
     *
-    * Connect-scoped: it composes as `EffIO.retry(connect, policy, retryOn = _.transient)`, and a
+    * Connect-scoped: it composes as `Eff.retry(connect, policy, retryOn = _.transient)`, and a
     * connect retry is safe by construction - a fresh attempt has no side effect beyond the attempt.
     * Mid-stream [[EmileError.IO IO]] failures deliberately carry no such predicate: whether an
     * in-flight request may be retried turns on idempotency a boolean cannot express, so
@@ -342,73 +337,60 @@ object EmileError:
 
   // A System-wrapped connect code is transient when it names an ephemeral network or resource
   // condition that clears on a fresh attempt, not a durable one.
-  private def transientConnectCode(code: ErrorCode): Boolean = code.value match
-    case ErrorCode.UV_EAGAIN | ErrorCode.UV_ECONNABORTED | ErrorCode.UV_EINTR | ErrorCode.UV_ENOBUFS | ErrorCode.UV_ENOMEM |
-        ErrorCode.UV_ENETDOWN =>
+  private def transientConnectCode(code: ErrorCode): Boolean = code match
+    case ErrorCode.EAGAIN | ErrorCode.ECONNABORTED | ErrorCode.EINTR | ErrorCode.ENOBUFS | ErrorCode.ENOMEM | ErrorCode.ENETDOWN =>
       true
     case _ => false
 end EmileError
 
-/** Maps a libuv error code to a typed [[EmileError.Bind]], falling through to
-  * [[EmileError.Bind.System]] for codes with no dedicated case.
-  */
 private[emile] object BindMapping:
-  def fromCode(code: Int): EmileError.Bind = code match
-    case ErrorCode.UV_EADDRINUSE => EmileError.Bind.AddressInUse
-    case ErrorCode.UV_EADDRNOTAVAIL => EmileError.Bind.AddressNotAvailable
-    case ErrorCode.UV_EACCES | ErrorCode.UV_EPERM => EmileError.Bind.PermissionDenied
-    case other => EmileError.Bind.System(ErrorCode(other))
+  def fromCode(code: ErrorCode): EmileError.Bind = code match
+    case ErrorCode.EADDRINUSE => EmileError.Bind.AddressInUse
+    case ErrorCode.EADDRNOTAVAIL => EmileError.Bind.AddressNotAvailable
+    case ErrorCode.EACCES | ErrorCode.EPERM => EmileError.Bind.PermissionDenied
+    case other => EmileError.Bind.System(other)
 
-/** Maps a libuv error code to a typed [[EmileError.Connect]], falling through to
-  * [[EmileError.Connect.System]] for codes with no dedicated case.
-  */
 private[emile] object ConnectMapping:
-  def fromCode(code: Int): EmileError.Connect = code match
-    case ErrorCode.UV_ECONNREFUSED => EmileError.Connect.ConnectionRefused
-    case ErrorCode.UV_ENETUNREACH => EmileError.Connect.NetworkUnreachable
-    case ErrorCode.UV_EHOSTUNREACH => EmileError.Connect.HostUnreachable
-    case ErrorCode.UV_EADDRNOTAVAIL => EmileError.Connect.AddressNotAvailable
-    case ErrorCode.UV_ETIMEDOUT => EmileError.Connect.TimedOut
-    case ErrorCode.UV_EACCES | ErrorCode.UV_EPERM => EmileError.Connect.PermissionDenied
-    case ErrorCode.UV_ENOENT => EmileError.Connect.NotFound
-    case ErrorCode.UV_EMFILE | ErrorCode.UV_ENFILE => EmileError.Connect.TooManyOpenFiles
-    case other => EmileError.Connect.System(ErrorCode(other))
+  def fromCode(code: ErrorCode): EmileError.Connect = code match
+    case ErrorCode.ECONNREFUSED => EmileError.Connect.ConnectionRefused
+    case ErrorCode.ENETUNREACH => EmileError.Connect.NetworkUnreachable
+    case ErrorCode.EHOSTUNREACH => EmileError.Connect.HostUnreachable
+    case ErrorCode.EADDRNOTAVAIL => EmileError.Connect.AddressNotAvailable
+    case ErrorCode.ETIMEDOUT => EmileError.Connect.TimedOut
+    case ErrorCode.EACCES | ErrorCode.EPERM => EmileError.Connect.PermissionDenied
+    case ErrorCode.ENOENT => EmileError.Connect.NotFound
+    case ErrorCode.EMFILE | ErrorCode.ENFILE => EmileError.Connect.TooManyOpenFiles
+    case other => EmileError.Connect.System(other)
 
-/** Maps a libuv error code to a typed [[EmileError.IO]], falling through to
-  * [[EmileError.IO.System]] for codes with no dedicated case.
-  */
 private[emile] object IOMapping:
-  def fromCode(code: Int): EmileError.IO = code match
-    case ErrorCode.UV_EOF => EmileError.IO.EndOfStream
-    case ErrorCode.UV_ECONNRESET => EmileError.IO.ConnectionReset
-    case ErrorCode.UV_EPIPE => EmileError.IO.BrokenPipe
-    case ErrorCode.UV_ETIMEDOUT => EmileError.IO.TimedOut
-    case ErrorCode.UV_EACCES | ErrorCode.UV_EPERM => EmileError.IO.PermissionDenied
-    case ErrorCode.UV_ENOENT => EmileError.IO.NotFound
-    case ErrorCode.UV_EMFILE | ErrorCode.UV_ENFILE => EmileError.IO.TooManyOpenFiles
-    case ErrorCode.UV_EEXIST => EmileError.IO.AlreadyExists
-    case ErrorCode.UV_ENOTEMPTY => EmileError.IO.DirectoryNotEmpty
-    case ErrorCode.UV_ENOTDIR => EmileError.IO.NotADirectory
-    case ErrorCode.UV_EISDIR => EmileError.IO.IsADirectory
-    case ErrorCode.UV_EMSGSIZE => EmileError.IO.MessageTooLarge
-    case other => EmileError.IO.System(ErrorCode(other))
+  def fromCode(code: ErrorCode): EmileError.IO = code match
+    case ErrorCode.EOF => EmileError.IO.EndOfStream
+    case ErrorCode.ECONNRESET => EmileError.IO.ConnectionReset
+    case ErrorCode.EPIPE => EmileError.IO.BrokenPipe
+    case ErrorCode.ETIMEDOUT => EmileError.IO.TimedOut
+    case ErrorCode.EACCES | ErrorCode.EPERM => EmileError.IO.PermissionDenied
+    case ErrorCode.ENOENT => EmileError.IO.NotFound
+    case ErrorCode.EMFILE | ErrorCode.ENFILE => EmileError.IO.TooManyOpenFiles
+    case ErrorCode.EEXIST => EmileError.IO.AlreadyExists
+    case ErrorCode.ENOTEMPTY => EmileError.IO.DirectoryNotEmpty
+    case ErrorCode.ENOTDIR => EmileError.IO.NotADirectory
+    case ErrorCode.EISDIR => EmileError.IO.IsADirectory
+    case ErrorCode.EMSGSIZE => EmileError.IO.MessageTooLarge
+    case other => EmileError.IO.System(other)
 
-/** Maps a `uv_spawn` exec errno to a typed [[EmileError.Spawn]], falling through to
-  * [[EmileError.Spawn.System]] for codes with no dedicated case. `ENOENT` (no such executable) and
-  * `EACCES` / `EPERM` (not executable) are the two exec failures with named cases.
-  */
+// Maps a `uv_spawn` exec errno to a typed `EmileError.Spawn`, falling through to
+// `EmileError.Spawn.System` for codes with no dedicated case. `ENOENT` (no such executable) and
+// `EACCES` / `EPERM` (not executable) are the two exec failures with named cases.
 private[emile] object SpawnMapping:
-  def fromCode(code: Int): EmileError.Spawn = code match
-    case ErrorCode.UV_ENOENT => EmileError.Spawn.NotFound
-    case ErrorCode.UV_EACCES | ErrorCode.UV_EPERM => EmileError.Spawn.PermissionDenied
-    case other => EmileError.Spawn.System(ErrorCode(other))
+  def fromCode(code: ErrorCode): EmileError.Spawn = code match
+    case ErrorCode.ENOENT => EmileError.Spawn.NotFound
+    case ErrorCode.EACCES | ErrorCode.EPERM => EmileError.Spawn.PermissionDenied
+    case other => EmileError.Spawn.System(other)
 
-/** Maps a libuv resolver code, with the host being resolved, to a typed [[EmileError.DNS]]. The
-  * `getaddrinfo` name-resolution codes become `UnknownHost` (which carries the host); all others
-  * become `System`.
-  */
+// Maps a libuv resolver code, with the host being resolved, to a typed `EmileError.DNS`. The `getaddrinfo`
+// name-resolution codes become `UnknownHost` (which carries the host); all others become `System`.
 private[emile] object DNSMapping:
-  def fromCode(code: Int, host: String): EmileError.DNS = code match
-    case ErrorCode.UV_EAI_NONAME | ErrorCode.UV_EAI_NODATA => EmileError.DNS.UnknownHost(host)
-    case ErrorCode.UV_EAI_AGAIN => EmileError.DNS.TemporaryFailure(host)
-    case other => EmileError.DNS.System(ErrorCode(other))
+  def fromCode(code: ErrorCode, host: String): EmileError.DNS = code match
+    case ErrorCode.EAI_NONAME | ErrorCode.EAI_NODATA => EmileError.DNS.UnknownHost(host)
+    case ErrorCode.EAI_AGAIN => EmileError.DNS.TemporaryFailure(host)
+    case other => EmileError.DNS.System(other)

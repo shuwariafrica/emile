@@ -18,7 +18,7 @@ package emile
 import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.duration.*
 
-import boilerplate.effect.EffIO
+import boilerplate.effect.Eff
 import cats.effect.IO
 import fs2.Chunk
 import com.comcast.ip4s.IpAddress
@@ -38,8 +38,8 @@ final class OffloadSpec extends EmileSuite:
     val afterThread = new AtomicReference[String]("")
     val program =
       for
-        _ <- EffIO.suspend(laneThread.set(Thread.currentThread().getName)).offload
-        _ <- EffIO.suspend(afterThread.set(Thread.currentThread().getName))
+        _ <- Eff.suspend(laneThread.set(Thread.currentThread().getName)).offload
+        _ <- Eff.suspend(afterThread.set(Thread.currentThread().getName))
       yield ()
     program.absolve.timeout(5.seconds).map { _ =>
       assert(laneThread.get.startsWith("emile-offload-"), s"lane thread was ${laneThread.get}")
@@ -51,37 +51,31 @@ final class OffloadSpec extends EmileSuite:
     val payload: Chunk[Byte] = Chunk.array("offloaded".getBytes("UTF-8"))
     TCP
       .bind(anyLoopback)
-      .widen[EmileError]
       .use { server =>
-        EffIO.liftF {
-          val srv =
-            server.accepted
-              .evalMap(
-                _.use(s =>
-                  s.read(payload.size).flatMap {
-                    case Some(chunk) => s.write(chunk)
-                    case None => EffIO.succeed(())
-                  }
-                )
+        val srv =
+          server.accepted
+            .evalMap(
+              _.use(s =>
+                s.read(payload.size).flatMap {
+                  case Some(chunk) => s.write(chunk)
+                  case None => Eff.succeed(())
+                }
               )
-              .head
-              .compile
-              .drain
-              .absolve
-          val cli =
-            TCP
-              .connect(server.address)
-              .widen[EmileError]
-              .use(s =>
-                EffIO.liftF(
-                  // The write and read register and hand back to the owner loop from a lane thread.
-                  (s.write(payload) *> s.read(payload.size)).offload.absolve
-                    .map(_.fold("")(c => new String(c.toArray, "UTF-8")))
-                )
-              )
-              .absolve
-          IO.both(srv, cli).map(_._2)
-        }
+            )
+            .head
+            .compile
+            .drain
+            .absolve
+        val cli =
+          TCP
+            .connect(server.address)
+            .use(s =>
+              // The write and read register and hand back to the owner loop from a lane thread.
+              (s.write(payload) *> s.read(payload.size)).offload.absolve
+                .map(_.fold("")(c => new String(c.toArray, "UTF-8")))
+            )
+            .absolve
+        IO.both(srv, cli).map(_._2)
       }
       .absolve
       .map(result => assertEquals(result, "offloaded"))
@@ -91,23 +85,27 @@ final class OffloadSpec extends EmileSuite:
   test("a whole TCP.connect scope runs offloaded") {
     TCP
       .bind(anyLoopback)
-      .widen[EmileError]
       .use { server =>
-        EffIO.liftF {
-          val srv = server.accepted.evalMap(_.use(_ => EffIO.liftF(IO.sleep(50.millis)))).head.compile.drain.absolve
-          val conn = TCP.connect(server.address).widen[EmileError].use(_ => EffIO.succeed(true)).offload.absolve
-          IO.both(srv, conn).map(_._2)
-        }
+        val srv = server.accepted.evalMap(_.use(_ => IO.sleep(50.millis))).head.compile.drain.absolve
+        val conn = TCP.connect(server.address).use(_ => Eff.succeed(true)).offload.absolve
+        IO.both(srv, conn).map(_._2)
       }
       .absolve
       .map(ok => assert(ok))
       .timeout(10.seconds)
   }
 
+  test("a typed failure raised inside offload is observed as that typed Left") {
+    val failing: Eff[EmileError.IO, Int] = Eff.fail(EmileError.IO.AlreadyClosed)
+    failing.offload.either.absolve
+      .map(result => assertEquals(result, Left(EmileError.IO.AlreadyClosed): Either[EmileError.IO, Int]))
+      .timeout(5.seconds)
+  }
+
   test("offload keeps E = Nothing on an infallible effect and lets a defect pass through") {
     val defect = new RuntimeException("boom")
-    val offloaded: EmIO[Nothing, Int] = EffIO.succeed(21).offload
-    val defective: EmIO[Nothing, Int] = EffIO.liftF(IO.raiseError[Int](defect)).offload
+    val offloaded: Eff[Nothing, Int] = Eff.succeed(21).offload
+    val defective: Eff[Nothing, Int] = IO.raiseError[Int](defect).offload
     for
       value <- offloaded.absolve
       caught <- defective.absolve.attempt

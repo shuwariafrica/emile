@@ -17,7 +17,7 @@ package emile
 
 import scala.scalanative.unsigned.*
 
-import boilerplate.effect.EffIO
+import boilerplate.effect.Eff
 
 import emile.unsafe.LibUV
 
@@ -32,23 +32,23 @@ object Memory:
     * exists - a Linux cgroup, z/OS `RLIMIT_MEMLIMIT` - but no limit is set). A present limit may be
     * either side of [[total]], so treat it as the budget, not a fraction of physical RAM.
     */
-  def constrained: EmIO[Nothing, Option[Long]] =
-    EffIO.suspend:
+  def constrained: Eff[Nothing, Option[Long]] =
+    Eff.suspend:
       val raw = LibUV.uv_get_constrained_memory()
       if raw == 0.toULong || raw == ULong.MaxValue then None else Some(raw.toLong)
 
   /** Free memory still available to the process under any limit, in bytes; `0` when unknown. Equals
     * [[free]] when the process is unconstrained.
     */
-  def available: EmIO[Nothing, Long] =
-    EffIO.suspend(LibUV.uv_get_available_memory().toLong)
+  def available: Eff[Nothing, Long] =
+    Eff.suspend(LibUV.uv_get_available_memory().toLong)
 
   /** Free physical RAM as the kernel reports it, in bytes; `0` when unknown. */
-  def free: EmIO[Nothing, Long] =
-    EffIO.suspend(LibUV.uv_get_free_memory().toLong)
+  def free: Eff[Nothing, Long] =
+    Eff.suspend(LibUV.uv_get_free_memory().toLong)
 
   /** Total physical RAM, in bytes; `0` when unknown. */
-  def total: EmIO[Nothing, Long] =
-    EffIO.suspend(LibUV.uv_get_total_memory().toLong)
+  def total: Eff[Nothing, Long] =
+    Eff.suspend(LibUV.uv_get_total_memory().toLong)
 
 end Memory

@@ -17,7 +17,8 @@ package emile
 
 import scala.concurrent.duration.FiniteDuration
 
-import boilerplate.effect.EffIO
+import boilerplate.effect.Eff
+import boilerplate.stream.EffStream
 import cats.effect.IO
 import fs2.Stream
 
@@ -27,9 +28,9 @@ object Timer:
   /** Sleeps for `delay`, then completes; cancelable. Backed by the cats-effect work-stealing pool's
     * per-worker timer heap, not a `uv_timer_t`.
     */
-  def after(delay: FiniteDuration): EmIO[Nothing, Unit] =
-    EffIO.liftF(IO.sleep(delay))
+  def after(delay: FiniteDuration): Eff[Nothing, Unit] =
+    IO.sleep(delay)
 
   /** A stream emitting `Unit` once per `period`, the first emission one `period` in. */
-  def interval(period: FiniteDuration): EmStream[Nothing, Unit] =
-    Stream.fixedRate[EffIO.Of[Nothing]](period)
+  def interval(period: FiniteDuration): EffStream[Nothing, Unit] =
+    Stream.fixedRate[Eff.Of[Nothing]](period)

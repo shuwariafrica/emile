@@ -15,10 +15,10 @@
  */
 package emile.compress
 
+import boilerplate.stream.EffPipe
 import cats.effect.IO
 import fs2.Stream
 
-import emile.EmPipe
 import emile.compress.brotli.BrotliDecodeParams
 import emile.compress.brotli.BrotliParams
 import emile.compress.brotli.Decoder as BrotliDecoder
@@ -38,8 +38,8 @@ import emile.compress.zstd.ZstdParams
 final class CoLinkSpec extends munit.CatsEffectSuite:
 
   private def roundTrip(
-    compress: EmPipe[Nothing, Byte, Byte],
-    decompress: EmPipe[CompressError, Byte, Byte],
+    compress: EffPipe[Nothing, Byte, Byte],
+    decompress: EffPipe[CompressError, Byte, Byte],
     input: Array[Byte]
   ): IO[Vector[Byte]] =
     Stream.emits(input.toIndexedSeq).through(compress).through(decompress).compile.toVector.absolve

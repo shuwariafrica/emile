@@ -17,7 +17,7 @@ package emile
 
 import scala.concurrent.duration.*
 
-import boilerplate.effect.EffIO
+import boilerplate.effect.Eff
 import cats.effect.IO
 import fs2.Chunk
 import com.comcast.ip4s.IpAddress
@@ -25,7 +25,7 @@ import com.comcast.ip4s.Ipv4Address
 import com.comcast.ip4s.Port
 import com.comcast.ip4s.SocketAddress
 
-// Covers [[TCP.bind]] / [[TCP.connect]] / [[StreamServer.accepted]] and the read / write socket
+// Covers `TCP.bind` / `TCP.connect` / `StreamServer.accepted` and the read / write socket
 // surface end-to-end over a loopback round-trip.
 final class TCPSpec extends EmileSuite:
 
@@ -35,9 +35,8 @@ final class TCPSpec extends EmileSuite:
   test("bind on loopback yields a loopback address with a kernel-picked port") {
     TCP
       .bind(anyLoopback)
-      .widen[EmileError]
       .use(server =>
-        EffIO.suspend:
+        Eff.suspend:
           val addr = server.address
           assert(addr.host.isLoopback)
           assert(addr.port.value != 0)
@@ -50,10 +49,27 @@ final class TCPSpec extends EmileSuite:
     val payload: Chunk[Byte] = Chunk.array("hello, emile!".getBytes("UTF-8"))
     TCP
       .bind(anyLoopback)
-      .widen[EmileError]
-      .use(server => EffIO.liftF(echoRoundTrip(server, payload)))
+      .use(server => echoRoundTrip(server, payload))
       .absolve
       .timeout(5.seconds)
+  }
+
+  test("a read parked when the socket releases is completed rather than left waiting") {
+    TCP
+      .bind(anyLoopback)
+      .use(server =>
+        TCP
+          .connect(server.address)
+          .use(socket => socket.read(1).either.absolve.start.flatMap(fibre => IO.sleep(200.millis).as(fibre)))
+          .absolve
+          .flatMap(fibre => fibre.joinWithNever.timeout(10.seconds))
+          .map {
+            case Left(EmileError.IO.AlreadyClosed) => ()
+            case other => fail(s"expected AlreadyClosed, got: $other")
+          }
+      )
+      .absolve
+      .timeout(15.seconds)
   }
 
   test("stress: 50 sequential connect+echo cycles exercise the GC under load") {
@@ -61,8 +77,7 @@ final class TCPSpec extends EmileSuite:
     val iterations = 50
     TCP
       .bind(anyLoopback)
-      .widen[EmileError]
-      .use(server => EffIO.liftF(stressEcho(server, payload, iterations)))
+      .use(server => stressEcho(server, payload, iterations))
       .absolve
       .timeout(60.seconds)
   }
@@ -71,8 +86,7 @@ final class TCPSpec extends EmileSuite:
     val payload: Chunk[Byte] = Chunk.array("streaming-emile-payload".getBytes("UTF-8"))
     TCP
       .bind(anyLoopback)
-      .widen[EmileError]
-      .use(server => EffIO.liftF(streamingEcho(server, payload)))
+      .use(server => streamingEcho(server, payload))
       .absolve
       .timeout(5.seconds)
   }
@@ -82,8 +96,7 @@ final class TCPSpec extends EmileSuite:
       List("vectored-", "emile-", "payload").map(part => Chunk.array(part.getBytes("UTF-8")))
     TCP
       .bind(anyLoopback)
-      .widen[EmileError]
-      .use(server => EffIO.liftF(vectoredEcho(server, parts)))
+      .use(server => vectoredEcho(server, parts))
       .absolve
       .timeout(5.seconds)
   }
@@ -93,8 +106,7 @@ final class TCPSpec extends EmileSuite:
     val parts: List[Chunk[Byte]] = (0 until 200).toList.map(i => Chunk.array(s"$i;".getBytes("UTF-8")))
     TCP
       .bind(anyLoopback)
-      .widen[EmileError]
-      .use(server => EffIO.liftF(vectoredEcho(server, parts)))
+      .use(server => vectoredEcho(server, parts))
       .absolve
       .timeout(5.seconds)
   }
@@ -108,7 +120,7 @@ final class TCPSpec extends EmileSuite:
               .read(payload.size)
               .flatMap:
                 case Some(chunk) => socket.write(chunk)
-                case None => EffIO.succeed(())
+                case None => Eff.succeed(())
           )
         )
         .head
@@ -119,15 +131,12 @@ final class TCPSpec extends EmileSuite:
     val cliWork: IO[Unit] =
       TCP
         .connect(server.address)
-        .widen[EmileError]
         .use(socket =>
-          EffIO.liftF(
-            for
-              _ <- socket.write(payload).absolve
-              echo <- socket.read(payload.size).absolve
-              _ <- IO(assertEquals(echo.fold(List.empty[Byte])(_.toList), payload.toList))
-            yield ()
-          )
+          for
+            _ <- socket.write(payload).absolve
+            echo <- socket.read(payload.size).absolve
+            _ <- IO(assertEquals(echo.fold(List.empty[Byte])(_.toList), payload.toList))
+          yield ()
         )
         .absolve
 
@@ -146,16 +155,13 @@ final class TCPSpec extends EmileSuite:
     val cliWork: IO[Unit] =
       TCP
         .connect(server.address)
-        .widen[EmileError]
         .use(socket =>
-          EffIO.liftF(
-            for
-              _ <- socket.write(payload).absolve
-              _ <- socket.endOfOutput.absolve
-              echo <- socket.reads.compile.to(Chunk).absolve
-              _ <- IO(assertEquals(echo.toList, payload.toList))
-            yield ()
-          )
+          for
+            _ <- socket.write(payload).absolve
+            _ <- socket.endOfOutput.absolve
+            echo <- socket.reads.compile.to(Chunk).absolve
+            _ <- IO(assertEquals(echo.toList, payload.toList))
+          yield ()
         )
         .absolve
 
@@ -175,15 +181,12 @@ final class TCPSpec extends EmileSuite:
     val cliWork: IO[Unit] =
       TCP
         .connect(server.address)
-        .widen[EmileError]
         .use(socket =>
-          EffIO.liftF(
-            for
-              _ <- socket.write(parts).absolve
-              echo <- socket.readN(expected.size).absolve
-              _ <- IO(assertEquals(echo.toList, expected.toList))
-            yield ()
-          )
+          for
+            _ <- socket.write(parts).absolve
+            echo <- socket.readN(expected.size).absolve
+            _ <- IO(assertEquals(echo.toList, expected.toList))
+          yield ()
         )
         .absolve
 
@@ -199,7 +202,7 @@ final class TCPSpec extends EmileSuite:
               .read(payload.size)
               .flatMap:
                 case Some(chunk) => socket.write(chunk)
-                case None => EffIO.succeed(())
+                case None => Eff.succeed(())
           )
         )
         .take(iterations.toLong)
@@ -210,15 +213,12 @@ final class TCPSpec extends EmileSuite:
     val oneCycle: IO[Unit] =
       TCP
         .connect(server.address)
-        .widen[EmileError]
         .use(socket =>
-          EffIO.liftF(
-            for
-              _ <- socket.write(payload).absolve
-              echo <- socket.read(payload.size).absolve
-              _ <- IO(assertEquals(echo.fold(List.empty[Byte])(_.toList), payload.toList))
-            yield ()
-          )
+          for
+            _ <- socket.write(payload).absolve
+            echo <- socket.read(payload.size).absolve
+            _ <- IO(assertEquals(echo.fold(List.empty[Byte])(_.toList), payload.toList))
+          yield ()
         )
         .absolve
 
