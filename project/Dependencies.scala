@@ -10,5 +10,5 @@ object Dependencies:
   val `boilerplate-effect` = boilerplate.withName("boilerplate-effect")
   val `boilerplate-fs2` = boilerplate.withName("boilerplate-fs2")
   val `boilerplate-testkit` = boilerplate.withName("boilerplate-testkit")
-  val `munit` = "org.scalameta" %% "munit" % "1.3.6"
+  val `munit` = "org.scalameta" %% "munit" % "1.3.7"
   val `munit-cats-effect` = "org.typelevel" %% "munit-cats-effect" % "2.2.1"
