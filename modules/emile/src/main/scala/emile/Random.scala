@@ -25,6 +25,7 @@ import boilerplate.Write
 import boilerplate.effect.Eff
 import cats.effect.IO
 
+import emile.unsafe.Finish
 import emile.unsafe.LibUV
 import emile.unsafe.LibUVPoller
 import emile.unsafe.Poller
@@ -46,12 +47,13 @@ object Random:
 
   export RandomSeams.fill
 
-  // Fills the bytes `slice` views, for the seam.
+  // Fills the bytes `slice` views, for the seam. The caller lent them, so a cancelled fill ends once
+  // no worker writes them.
   private[emile] def fillView(slice: Slice[Write]): Eff[EmileError.IO, Unit] =
     if slice.isEmpty then Eff.succeed(())
     else
       Eff.attempt(
-        LibUVPollingSystem.currentPoller.flatMap(poller => randomFill(poller, slice.unsafePtr, slice.length, slice)),
+        LibUVPollingSystem.currentPoller.flatMap(poller => randomFill(poller, slice.unsafePtr, slice.length, slice, lent = true)),
         EmileError.IO.Unexpected(_)
       )
 
@@ -64,7 +66,7 @@ object Random:
     else
       val array = new Array[Byte](n)
       Eff.attempt(
-        LibUVPollingSystem.currentPoller.flatMap(poller => randomFill(poller, array.atUnsafe(0), n, array)).as(array),
+        LibUVPollingSystem.currentPoller.flatMap(poller => randomFill(poller, array.atUnsafe(0), n, array, lent = false)).as(array),
         EmileError.IO.Unexpected(_)
       )
 
@@ -72,24 +74,29 @@ object Random:
   // scalafix:off DisableSyntax
 
   // uv_random with flags 0; async, so it runs on the threadpool. `keepAlive` holds the fill buffer
-  // reachable until the callback fires. A queued fill cancels to UV_ECANCELED like any threadpool op.
-  private def randomFill(poller: LibUVPoller, buf: Ptr[Byte], len: Int, keepAlive: AnyRef): IO[Unit] =
+  // reachable until the callback fires. A fill into `lent` memory ends its cancelled effect only once
+  // the final callback has run; an array of the request's own needs no wait.
+  private def randomFill(poller: LibUVPoller, buf: Ptr[Byte], len: Int, keepAlive: AnyRef, lent: Boolean): IO[Unit] =
     IO.async[Unit]: cb =>
       Routing.onOwner(poller):
         val req = allocRandomRequest()
+        val finish = new Finish
         val completion = StatusCompletion(
-          status => if status < 0 then cb(Left(IOMapping.fromCode(ErrorCode(status)))) else cb(Right(())),
+          status =>
+            try cb(if status < 0 then Left(IOMapping.fromCode(ErrorCode(status))) else Right(()))
+            finally finish.run(),
           t => cb(Left(EmileError.IO.Unexpected(t))),
           keepAlive
         )
-        Poller.storeReq(poller, req, completion, cancellable = true)
+        val token = Poller.storeWork(poller, req, completion)
         val rc = LibUV.uv_random(poller.loop, req, buf, len.toCSize, 0.toUInt, randomCb)
         if rc < 0 then
           Poller.unstoreReq(poller, req)
           stdlib.free(req)
           cb(Left(IOMapping.fromCode(ErrorCode(rc))))
           None
-        else Some(Routing.onOwner(poller)(LibUV.uv_cancel(req): Unit))
+        else if lent then Poller.cancellingAfter(poller, req, token, completion, finish)
+        else Poller.cancelling(poller, req, token, completion)
 
   // uv_random is not an fs request, so the uv_random_t is freed directly (no uv_fs_req_cleanup).
   private val randomCb: LibUV.RandomCB = (req: Ptr[Byte], status: CInt, _: Ptr[Byte], _: CSize) =>

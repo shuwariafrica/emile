@@ -85,6 +85,27 @@ final class IPCLinuxSpec extends EmileSuite:
       .timeout(5.seconds)
   }
 
+  // An unpaired surrogate has no UTF-8 encoding, so the name would bind or connect as another; U+0000 is
+  // an abstract name's own byte and is kept.
+  test("bind and connect refuse an abstract name holding an unpaired surrogate, and keep one holding U+0000") {
+    val name = IPCAddress.Abstract(s"$uniqueName\ud800")
+    val bound = IPC.bind(name).use(_ => Eff.succeed(())).either.absolve
+    val connected = IPC.connect(name).use(_ => Eff.succeed(())).either.absolve
+    val withNul = IPCAddress.Abstract(s"$uniqueName\u0000x")
+    bound
+      .both(connected)
+      .flatMap { (bindOutcome, connectOutcome) =>
+        bindOutcome match
+          case Left(EmileError.Bind.InvalidAddress(_)) => ()
+          case other => fail(s"expected Bind.InvalidAddress, got: $other")
+        connectOutcome match
+          case Left(EmileError.Connect.InvalidAddress(_)) => ()
+          case other => fail(s"expected Connect.InvalidAddress, got: $other")
+        IPC.bind(withNul).use(server => Eff.suspend(assertEquals(server.address, withNul))).absolve
+      }
+      .timeout(5.seconds)
+  }
+
   test("bind and connect refuse an unnamed address") {
     val bound = IPC.bind(IPCAddress.Unnamed).use(_ => Eff.succeed(())).either.absolve
     val connected = IPC.connect(IPCAddress.Unnamed).use(_ => Eff.succeed(())).either.absolve
@@ -112,6 +133,38 @@ final class IPCLinuxSpec extends EmileSuite:
       )
       .timeout(5.seconds)
   }
+
+  test("chmod refuses a symbolic link put in the socket's place, and the file it names keeps its mode") {
+    replaced((path, target) => IO.blocking(Files.createSymbolicLink(Path.of(path), target): Unit))((_, target) => target)
+  }
+
+  test("chmod refuses a regular file put in the socket's place, and keeps its mode") {
+    replaced((path, target) => IO.blocking(Files.move(target, Path.of(path)): Unit))((path, _) => Path.of(path))
+  }
+
+  // Moves the bound socket file aside and puts `swap` in its place (given the path and a 0600 regular
+  // file), then asks the server for 0666: the chmod is refused, and the file `kept` names keeps 0600.
+  private def replaced(swap: (String, Path) => IO[Unit])(kept: (String, Path) => Path): IO[Unit] =
+    tempSocketPath.use: path =>
+      val target = Path.of(path).resolveSibling("target")
+      val aside = Path.of(path).resolveSibling("aside.sock")
+      IPC
+        .bind(IPCAddress.Path(path))
+        .use(server =>
+          for
+            _ <- IO.blocking(Files.write(target, Array[Byte](1)): Unit)
+            _ <- FS.chmod(target, Permissions(0x180)).absolve
+            _ <- IO.blocking(Files.move(Path.of(path), aside): Unit)
+            _ <- swap(path, target)
+            outcome <- server.chmod(Permissions(0x1b6)).either.absolve
+            status <- FS.stat(kept(path, target)).absolve
+            _ <- IO.blocking(List(Path.of(path), aside, target).foreach(Files.deleteIfExists(_): Unit))
+          yield
+            assert(outcome.isLeft, "chmod set a mode through a path that no longer names the socket")
+            assertEquals(status.permissions, Permissions(0x180), "the file in the socket's place changed mode")
+        )
+        .absolve
+        .timeout(5.seconds)
 
   test("socket permissions are applied before the server accepts, blocking a wider connect") {
     assume(unistd.geteuid() != 0.toUInt, "root connects whatever the socket's mode")

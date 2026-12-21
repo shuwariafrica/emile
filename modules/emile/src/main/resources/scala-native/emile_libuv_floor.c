@@ -13,5 +13,8 @@
 #error "emile requires libuv 1.51.0 or later; this build's <uv.h> is older"
 #endif
 
+/* 1 when a libuv of `version` (uv_version's form) is at or above the floor, else 0. */
+int emile_libuv_floor_admits(unsigned int version) { return version >= EMILE_LIBUV_FLOOR; }
+
 /* 1 when the libuv this process runs is at or above the floor, else 0. */
-int emile_libuv_floor_met(void) { return uv_version() >= EMILE_LIBUV_FLOOR; }
+int emile_libuv_floor_met(void) { return emile_libuv_floor_admits(uv_version()); }

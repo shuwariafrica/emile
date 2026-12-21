@@ -21,6 +21,8 @@ import boilerplate.Slice
 import boilerplate.effect.Eff
 import cats.effect.IO
 import cats.effect.unsafe.IORuntime
+import cats.syntax.all.*
+import fs2.Chunk
 import fs2.Stream
 
 import emile.Emile
@@ -145,6 +147,65 @@ final class ZstdSpec extends munit.CatsEffectSuite:
       val accepted = decompressed(ZstdDecodeParams(Budget.unlimited), bytes).map(out => assertEquals(out.length, data.length))
       refused *> accepted
     }
+  }
+
+  test("two frames with a skippable frame between decode whole, however the input is chunked") {
+    val data = sample(2000).toVector
+    // A skippable frame (RFC 8878 section 3.1.2): its magic, its length, its four bytes.
+    val skippable = Vector[Byte](0x50, 0x2a, 0x4d, 0x18, 4, 0, 0, 0, 1, 2, 3, 4)
+    compressed(ZstdParams.default, data.toArray).flatMap { frame =>
+      everyChunking(frame ++ skippable ++ frame).traverse_(chunks =>
+        decoded(chunks).map {
+          case Right(bytes) => assertEquals(bytes, data ++ data, s"split ${chunks.map(_.length)}")
+          case Left(error) => fail(s"expected both frames for ${chunks.map(_.length)}, got $error")
+        }
+      )
+    }
+  }
+
+  test("bytes after a frame that begin no frame are Malformed, in the same chunk or the next") {
+    compressed(ZstdParams.default, sample(2000)).flatMap { frame =>
+      List(List(frame ++ Vector[Byte](1, 2, 3, 4)), List(frame, Vector[Byte](1, 2, 3, 4))).traverse_(chunks =>
+        decoded(chunks).map(out => assertMalformed(out, chunks.map(_.length)))
+      )
+    }
+  }
+
+  test("a session used after its release fails as a defect, and a second release does nothing") {
+    val decoder = Decoder
+      .session(ZstdDecodeParams(Budget.unlimited))
+      .absolve
+      .allocated
+      .flatMap((session, release) => release *> release *> session.update(Slice.of(Array[Byte](1))).absolve.attempt)
+    val encoder = Encoder
+      .session(ZstdParams.default)
+      .absolve
+      .allocated
+      .flatMap((session, release) => release *> release *> session.update(Slice.of(Array[Byte](1))).absolve.attempt)
+    (decoder, encoder).tupled.map((d, e) => assertReleased(List(d, e)))
+  }
+
+  private def decoded(chunks: List[Vector[Byte]]): IO[Either[Throwable, Vector[Byte]]] =
+    Stream
+      .emits(chunks)
+      .flatMap(chunk => Stream.chunk(Chunk.from(chunk)))
+      .through(Decoder.decompress(ZstdDecodeParams(Budget.unlimited)))
+      .compile
+      .toVector
+      .absolve
+      .attempt
+
+  // The input whole, split at every point, and one byte per chunk.
+  private def everyChunking(input: Vector[Byte]): List[List[Vector[Byte]]] =
+    List(input) :: (1 until input.length).toList.map(i => List(input.take(i), input.drop(i))) ::: List(input.map(Vector(_)).toList)
+
+  private def assertMalformed(out: Either[Throwable, Vector[Byte]], split: List[Int]): Unit = out match
+    case Left(_: CompressError.Malformed) => ()
+    case other => fail(s"expected Malformed for $split, got $other")
+
+  private def assertReleased(outcomes: List[Either[Throwable, Chunk[Byte]]]): Unit = outcomes.foreach {
+    case Left(e: IllegalStateException) => assert(e.getMessage.nn.contains("used after its release"), e.getMessage)
+    case other => fail(s"expected the release's defect, got $other")
   }
 end ZstdSpec
 

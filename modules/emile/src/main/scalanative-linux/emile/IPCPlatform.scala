@@ -15,11 +15,8 @@
  */
 package emile
 
-import scala.scalanative.libc.errno as libcErrno
-import scala.scalanative.posix.sys.stat
 import scala.scalanative.unsafe.CInt
 import scala.scalanative.unsafe.Ptr
-import scala.scalanative.unsigned.*
 
 import boilerplate.CText
 import boilerplate.effect.Eff
@@ -46,7 +43,7 @@ private[emile] object IPCPlatform:
           .of(value)
           .fold(
             _ => ErrorCode.EINVAL.value,
-            text => if stat.chmod(text.unsafePtr, Permissions.unwrap(permissions).toUInt) == 0 then 0 else -libcErrno.errno
+            text => SocketMode.set(text, permissions)
           )
       case _ => 0
 

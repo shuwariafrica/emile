@@ -21,6 +21,8 @@ import boilerplate.Slice
 import boilerplate.effect.Eff
 import cats.effect.IO
 import cats.effect.unsafe.IORuntime
+import cats.syntax.all.*
+import fs2.Chunk
 import fs2.Stream
 
 import emile.Emile
@@ -129,6 +131,45 @@ final class BrotliSpec extends munit.CatsEffectSuite:
       case Left(_: CompressError.Malformed) => ()
       case other => fail(s"expected Malformed, got $other")
     }
+  }
+
+  test("a byte after the brotli stream is Malformed, in the same chunk or the next") {
+    compressed(BrotliParams.default, sample(2000)).flatMap { stream =>
+      List(List(stream :+ 1.toByte), List(stream, Vector[Byte](1))).traverse_(chunks =>
+        Stream
+          .emits(chunks)
+          .flatMap(chunk => Stream.chunk(Chunk.from(chunk)))
+          .through(Decoder.decompress(BrotliDecodeParams(Budget.unlimited)))
+          .compile
+          .toVector
+          .absolve
+          .attempt
+          .map(out => assertMalformed(out, chunks.map(_.length)))
+      )
+    }
+  }
+
+  test("a session used after its release fails as a defect, and a second release does nothing") {
+    val decoder = Decoder
+      .session(BrotliDecodeParams(Budget.unlimited))
+      .absolve
+      .allocated
+      .flatMap((session, release) => release *> release *> session.update(Slice.of(Array[Byte](1))).absolve.attempt)
+    val encoder = Encoder
+      .session(BrotliParams.default)
+      .absolve
+      .allocated
+      .flatMap((session, release) => release *> release *> session.update(Slice.of(Array[Byte](1))).absolve.attempt)
+    (decoder, encoder).tupled.map((d, e) => assertReleased(List(d, e)))
+  }
+
+  private def assertMalformed(out: Either[Throwable, Vector[Byte]], split: List[Int]): Unit = out match
+    case Left(_: CompressError.Malformed) => ()
+    case other => fail(s"expected Malformed for $split, got $other")
+
+  private def assertReleased(outcomes: List[Either[Throwable, Chunk[Byte]]]): Unit = outcomes.foreach {
+    case Left(e: IllegalStateException) => assert(e.getMessage.nn.contains("used after its release"), e.getMessage)
+    case other => fail(s"expected the release's defect, got $other")
   }
 end BrotliSpec
 

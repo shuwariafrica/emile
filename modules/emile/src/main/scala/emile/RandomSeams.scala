@@ -26,6 +26,7 @@ import boilerplate.effect.Eff
 object RandomSeams:
 
   /** Fills the bytes `s` views with random bytes; an empty view is a no-op. The effect writes them
-    * when it runs and until it completes, so it cannot outlive a lent view.
+    * when it runs and until it completes, so it cannot outlive a lent view; a cancelled fill ends
+    * only once no worker writes them.
     */
   def fill(s: Slice[Write]^): Eff[EmileError.IO, Unit]^{s} = Random.fillView(s.unsafeAssumePure)

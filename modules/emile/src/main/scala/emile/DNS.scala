@@ -45,8 +45,8 @@ import emile.unsafe.LibUVPoller
 import emile.unsafe.Poller
 import emile.unsafe.Routing
 import emile.unsafe.SockAddr
-import emile.unsafe.ZoneLookup
-import emile.unsafe.Zones
+import emile.unsafe.ZoneRefusal
+import emile.unsafe.ZoneScope
 
 /** Forward and reverse name resolution over libuv's asynchronous `getaddrinfo` / `getnameinfo`.
   * Resolution order follows the platform resolver. Lookups run on libuv's process-wide worker
@@ -106,18 +106,15 @@ object DNS:
     def parse(text: String): Option[IpAddress] = IpAddress.fromString(text)
     def zoned(address: IpAddress): Boolean = address.fold(_ => false, _ => true)
 
-  // The rule runs on the offload lane, every text: its cost is bounded, but a literal's check costs
-  // about a loop's whole budget.
+  // The rule runs on the calling fibre, every text: its bounds hold the costliest text it admits within
+  // the loop's budget, under one round trip to the offload lane.
   private def checked(text: String): Eff[EmileError.DNS, ResolverText[IpAddress]] =
     Eff
-      .attempt(
-        LibUVPollingSystem.currentOffload.flatMap(lane => IO(ResolverRule.check(text, Ip4sVocabulary)).evalOn(lane)),
-        EmileError.DNS.Unexpected(_)
-      )
+      .attempt(IO(ResolverRule.check(text, Ip4sVocabulary)), EmileError.DNS.Unexpected(_))
       .flatMap(_.fold(detail => Eff.fail(EmileError.DNS.InvalidName(detail)), Eff.succeed(_)))
 
   // A literal resolves to the address the rule read, with no query and so no text in C. Its zone is
-  // looked up on the lane, as the check was.
+  // looked up on the calling fibre, as the check was: a socket, an ioctl and a close, none of which blocks.
   private def literal(
     address: IpAddress,
     zone: Option[String],
@@ -125,29 +122,23 @@ object DNS:
   ): Eff[EmileError.DNS, NonEmptyList[SocketAddress[IpAddress]]] =
     zone.fold(Eff.succeed(NonEmptyList.one(SocketAddress(address, port)))) { z =>
       Eff
-        .attempt(LibUVPollingSystem.currentOffload.flatMap(lane => IO(scope(z)).evalOn(lane)), EmileError.DNS.Unexpected(_))
+        .attempt(IO(scope(z)), EmileError.DNS.Unexpected(_))
         .flatMap(_.fold(Eff.fail(_), _ => Eff.succeed(NonEmptyList.one(SocketAddress(zoned(address, z), port)))))
     }
 
   private def zoned(address: IpAddress, zone: String): IpAddress =
     address.fold(identity, (v6: Ipv6Address) => v6.withScopeId(zone))
 
-  // A zone of digits is an index, unless an interface has that name, which getaddrinfo reads first:
-  // text with two readings, refused. Any other zone names an interface, looked up through C text; one
-  // that names none is refused, and a lookup that itself failed is the system's error.
+  // A lookup that itself failed is the system's error; every other refusal is the text's.
   private def scope(zone: String): Either[EmileError.DNS, Unit] =
-    CTexts.of("zone", zone)(EmileError.DNS.InvalidName(_)).flatMap { text =>
-      val digits = zone.forall(c => c >= '0' && c <= '9')
-      Zones.index(text) match
-        case ZoneLookup.Found(_) if digits =>
-          Left(EmileError.DNS.InvalidName(s"the zone \"${ResolverRule.shown(zone)}\" names an interface and an index"))
-        case ZoneLookup.Found(_) => Right(())
-        case ZoneLookup.NoInterface if digits =>
-          zone.toIntOption.toRight(EmileError.DNS.InvalidName("a zone index out of range")).map(_ => ())
-        case ZoneLookup.NoInterface =>
-          Left(EmileError.DNS.InvalidName(s"the zone \"${ResolverRule.shown(zone)}\" names no interface"))
-        case ZoneLookup.Failed(code) => Left(EmileError.DNS.System(code))
-    }
+    ZoneScope
+      .of(zone)
+      .left
+      .map {
+        case ZoneRefusal.Failed(code) => EmileError.DNS.System(code)
+        case refusal => EmileError.DNS.InvalidName(ZoneScope.detail(zone, refusal))
+      }
+      .map(_ => ())
 
   private def lookup(name: String, port: Port, label: String): Eff[EmileError.DNS, NonEmptyList[SocketAddress[IpAddress]]] =
     CTexts
@@ -184,16 +175,14 @@ object DNS:
           t => cb(Left(EmileError.DNS.Unexpected(t))),
           (node, service)
         )
-        Poller.storeReq(poller, req, completion, cancellable = true)
+        val token = Poller.storeWork(poller, req, completion)
         val rc = startGetAddrInfo(poller, req, node, service)
         if rc < 0 then
           Poller.unstoreReq(poller, req)
           stdlib.free(req)
           cb(Left(DNSMapping.fromCode(ErrorCode(rc), label)))
           None
-        else
-          // Cancellation cancels the queued getaddrinfo; its callback then fires UV_ECANCELED.
-          Some(Routing.onOwner(poller)(LibUV.uv_cancel(req): Unit))
+        else Poller.cancelling(poller, req, token, completion)
 
   private def getNameInfo(poller: LibUVPoller, addr: IpAddress): IO[String] =
     IO.async[String]: cb =>
@@ -204,7 +193,7 @@ object DNS:
             cb(if status < 0 then Left(DNSMapping.fromCode(ErrorCode(status), addr.toString)) else Right(fromCString(hostname))),
           t => cb(Left(EmileError.DNS.Unexpected(t)))
         )
-        Poller.storeReq(poller, req, completion, cancellable = true)
+        val token = Poller.storeWork(poller, req, completion)
         startGetNameInfo(poller, req, addr) match
           case Left(refused) =>
             Poller.unstoreReq(poller, req)
@@ -216,7 +205,7 @@ object DNS:
             stdlib.free(req)
             cb(Left(DNSMapping.fromCode(ErrorCode(rc), addr.toString)))
             None
-          case Right(_) => Some(Routing.onOwner(poller)(LibUV.uv_cancel(req): Unit))
+          case Right(_) => Poller.cancelling(poller, req, token, completion)
 
   // uv_getaddrinfo_cb: the completion reads the list; then the list and the request are freed.
   private val gaiCb: LibUV.GetAddrInfoCB = (req: Ptr[Byte], status: CInt, res: Ptr[Byte]) =>

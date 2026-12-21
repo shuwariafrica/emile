@@ -21,6 +21,8 @@ import boilerplate.Slice
 import boilerplate.effect.Eff
 import cats.effect.IO
 import cats.effect.unsafe.IORuntime
+import cats.syntax.all.*
+import fs2.Chunk
 import fs2.Stream
 
 import emile.Emile
@@ -185,6 +187,141 @@ final class ZlibSpec extends munit.CatsEffectSuite:
     }
     withReset *> withoutReset
   }
+
+  test("two gzip members decode whole, however the input is chunked") {
+    members.flatMap { (first, second) =>
+      val joined = first ++ second
+      everyChunking(joined).traverse_(chunks =>
+        decoded(Framing.Gzip, chunks).map(out => assertDecoded(out, memberData ++ memberData, chunks.map(_.length)))
+      )
+    }
+  }
+
+  test("zero bytes between and after gzip members are padding, however the input is chunked") {
+    val padding = Vector.fill[Byte](512)(0)
+    members.flatMap { (first, second) =>
+      val between = everyChunking(first ++ padding ++ second).traverse_(chunks =>
+        decoded(Framing.Gzip, chunks).map(out => assertDecoded(out, memberData ++ memberData, chunks.map(_.length)))
+      )
+      val after = everyChunking(first ++ padding).traverse_(chunks =>
+        decoded(Framing.Gzip, chunks).map(out => assertDecoded(out, memberData, chunks.map(_.length)))
+      )
+      between *> after
+    }
+  }
+
+  test("a byte that begins no gzip member, after a member or its padding, and padding before any member, are Malformed") {
+    members.flatMap { (first, _) =>
+      List(
+        List(first :+ 7.toByte),
+        List(first ++ Vector[Byte](0, 0, 7)),
+        List(first, Vector[Byte](0, 0, 7)),
+        List(Vector[Byte](0, 0) ++ first)
+      ).traverse_(chunks => decoded(Framing.Gzip, chunks).map(out => assertMalformed(out, chunks.map(_.length))))
+    }
+  }
+
+  test("gzip input that ends inside a member's header, or holds no member, is Truncated") {
+    members.flatMap { (first, _) =>
+      List(List(first.take(5)), List(Vector.empty[Byte])).traverse_(chunks =>
+        decoded(Framing.Gzip, chunks).map {
+          case Left(_: CompressError.Truncated) => ()
+          case other => fail(s"expected Truncated for ${chunks.map(_.length)}, got $other")
+        }
+      )
+    }
+  }
+
+  test("a byte after a zlib stream or a whole raw stream is Malformed, in the same chunk or the next") {
+    for
+      zlib <- deflated(DeflateParams(Framing.Zlib), memberData.toArray)
+      raw <- deflated(DeflateParams(Framing.raw(15)), memberData.toArray)
+      _ <- List(
+             Framing.Zlib -> List(zlib :+ 1.toByte),
+             Framing.Zlib -> List(zlib, Vector[Byte](0)),
+             Framing.raw(15) -> List(raw :+ 7.toByte),
+             Framing.raw(15) -> List(raw, Vector[Byte](7))
+           ).traverse_((framing, chunks) => decoded(framing, chunks).map(out => assertMalformed(out, chunks.map(_.length))))
+    yield ()
+  }
+
+  // RFC 7692 section 7.2.3.4: a message whose final block is followed by padding, then a message
+  // compressed over the same window, each with the 00 00 ff ff tail the receiver appends (7.2.2).
+  test("a raw session decodes the blocks after a final block over the same window") {
+    val hello = "Hello".getBytes("UTF-8")
+    val tail = Array[Byte](0, 0, -1, -1)
+    val first = Array(0xf3, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00, 0x00).map(_.toByte) ++ tail
+    val second = Deflate
+      .session(DeflateParams(Framing.raw(15)))
+      .use(session =>
+        for
+          _ <- session.update(Slice.of(hello))
+          _ <- session.flush
+          _ <- session.update(Slice.of(hello))
+          block <- session.flush
+        yield block
+      )
+      .absolve
+    second.flatMap(block =>
+      Inflate
+        .session(InflateParams(Framing.raw(15), Budget.unlimited))
+        .use(session =>
+          for
+            a <- session.update(Slice.of(first))
+            b <- session.update(Slice.of(block.toArray))
+          yield s"${new String(a.toArray, "UTF-8")}|${new String(b.toArray, "UTF-8")}"
+        )
+        .absolve
+        .map(out => assertEquals(out, "Hello|Hello"))
+    )
+  }
+
+  test("a session used after its release fails as a defect, and a second release does nothing") {
+    val inflate = Inflate
+      .session(InflateParams(Framing.Zlib, Budget.unlimited))
+      .absolve
+      .allocated
+      .flatMap((session, release) => release *> release *> session.update(Slice.of(Array[Byte](1))).absolve.attempt)
+    val deflate = Deflate
+      .session(DeflateParams(Framing.Zlib))
+      .absolve
+      .allocated
+      .flatMap((session, release) => release *> release *> session.update(Slice.of(Array[Byte](1))).absolve.attempt)
+    (inflate, deflate).tupled.map { (in, out) =>
+      List(in, out).foreach {
+        case Left(e: IllegalStateException) => assert(e.getMessage.nn.contains("used after its release"), e.getMessage)
+        case other => fail(s"expected the release's defect, got $other")
+      }
+    }
+  }
+
+  private val memberData: Vector[Byte] = sample(3000).toVector
+
+  // Two gzip members of the same data.
+  private def members: IO[(Vector[Byte], Vector[Byte])] =
+    deflated(DeflateParams(Framing.Gzip), memberData.toArray).map(member => (member, member))
+
+  // The input whole, split at every point, and one byte per chunk.
+  private def everyChunking(input: Vector[Byte]): List[List[Vector[Byte]]] =
+    List(input) :: (1 until input.length).toList.map(i => List(input.take(i), input.drop(i))) ::: List(input.map(Vector(_)).toList)
+
+  private def decoded(framing: Framing, chunks: List[Vector[Byte]]): IO[Either[Throwable, Vector[Byte]]] =
+    Stream
+      .emits(chunks)
+      .flatMap(chunk => Stream.chunk(Chunk.from(chunk)))
+      .through(Inflate.decompress(InflateParams(framing, Budget.unlimited)))
+      .compile
+      .toVector
+      .absolve
+      .attempt
+
+  private def assertDecoded(out: Either[Throwable, Vector[Byte]], expected: Vector[Byte], split: List[Int]): Unit = out match
+    case Right(bytes) => assertEquals(bytes, expected, s"split $split")
+    case Left(error) => fail(s"expected the members' data for $split, got $error")
+
+  private def assertMalformed(out: Either[Throwable, Vector[Byte]], split: List[Int]): Unit = out match
+    case Left(_: CompressError.Malformed) => ()
+    case other => fail(s"expected Malformed for $split, got $other")
 end ZlibSpec
 
 object ZlibSpec:

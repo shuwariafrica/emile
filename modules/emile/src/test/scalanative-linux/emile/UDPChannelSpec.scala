@@ -137,6 +137,126 @@ final class UDPChannelSpec extends EmileSuite:
       .timeout(10.seconds)
   }
 
+  // The batch is checked whole before any datagram leaves: a marker sent after the refused batch is the
+  // first datagram the receiver sees.
+  test("a send refuses a GSO segment the kernel would truncate or this channel cannot segment by, sending nothing") {
+    UDP
+      .channel(v4, ChannelConfig.default)
+      .use(receiver =>
+        UDP
+          .channel(v4, ChannelConfig.default)
+          .use { sender =>
+            val good = Outbound(Slice.of(bytes(4)), receiver.localAddress, ECN.NotEct, None, None)
+            val tooMany = sender.capabilities.maxGsoSegments + 1
+            val refused = List(
+              Outbound(Slice.of(bytes(4)), receiver.localAddress, ECN.NotEct, None, Some(0)),
+              Outbound(Slice.of(bytes(4)), receiver.localAddress, ECN.NotEct, None, Some(65536)),
+              Outbound(Slice.of(bytes(tooMany)), receiver.localAddress, ECN.NotEct, None, Some(1))
+            )
+            for
+              outcomes <- refused.traverse(bad => sender.sendBatch(List(good, bad)).either.absolve)
+              _ <- IO(outcomes.zipWithIndex.foreach {
+                     case (Left(EmileError.IO.InvalidArgument(_)), _) => ()
+                     case (other, i) => fail(s"case $i: expected IO.InvalidArgument, got: $other")
+                   })
+              _ <- sender.sendBatch(List(Outbound(Slice.of(bytes(7)), receiver.localAddress, ECN.NotEct, None, None))).absolve
+              first <- receiver.receive.take(1).compile.toList.absolve.timeout(5.seconds)
+              _ <- IO(assertEquals(first.map(_.payload.size), List(7)))
+            yield ()
+          }
+      )
+      .absolve
+      .timeout(10.seconds)
+  }
+
+  test("a send refuses a source of the other family than the channel's socket") {
+    UDP
+      .channel(v4, ChannelConfig.default)
+      .use(channel =>
+        channel
+          .sendBatch(List(Outbound(Slice.of(bytes(4)), channel.localAddress, ECN.NotEct, Some(Ipv6Address.fromString("::1").get), None)))
+          .either
+          .absolve
+          .map {
+            case Left(EmileError.IO.InvalidArgument(_)) => ()
+            case other => fail(s"expected IO.InvalidArgument, got: $other")
+          }
+      )
+      .absolve
+      .timeout(10.seconds)
+  }
+
+  // A dual-stack IPv6 socket sends an IPv4 datagram from the IPv4 source it is given, in its v4-mapped form;
+  // 127.0.0.2 is a loopback address the kernel would not choose itself for 127.0.0.1.
+  test("an IPv4 source on a dual-stack IPv6 channel is the source the receiver sees") {
+    val wildcard: SocketAddress[IpAddress] = SocketAddress(Ipv6Address.fromString("::").get, Port.fromInt(0).get)
+    val source = Ipv4Address.fromString("127.0.0.2").get
+    UDP
+      .channel(v4, ChannelConfig.default)
+      .use(receiver =>
+        UDP
+          .channel(wildcard, ChannelConfig.default)
+          .use(sender =>
+            for
+              _ <- sender.sendBatch(List(Outbound(Slice.of(bytes(4)), receiver.localAddress, ECN.NotEct, Some(source), None))).absolve
+              got <- receiver.receive.take(1).compile.toList.absolve.timeout(5.seconds)
+              _ <- IO(assertEquals(got.map(_.envelope.peer.host), List(source: IpAddress)))
+            yield ()
+          )
+      )
+      .absolve
+      .timeout(10.seconds)
+  }
+
+  // Two channels on one loop, one preloaded with a burst and the other with one datagram: a drain bounded
+  // per readiness hands the loop back before the burst is drained, so the single datagram is served first.
+  test("a channel's drain stops after a bound per readiness, so another channel on its loop is served before a burst") {
+    val burst = 100
+    val drained = new java.util.concurrent.atomic.AtomicInteger(0)
+    val servedAfter = new java.util.concurrent.atomic.AtomicInteger(-1)
+    UDP
+      .channel(v4, ChannelConfig.default)
+      .use(full =>
+        UDP
+          .channel(v4, ChannelConfig.default)
+          .use(single =>
+            UDP
+              .channel(v4, ChannelConfig.default)
+              .use { sender =>
+                val one = (to: SocketAddress[IpAddress]) => Outbound(Slice.of(bytes(1)), to, ECN.NotEct, None, None)
+                for
+                  _ <- IO(
+                         assert(
+                           unsafe.LiveHandle.poller(UDPChannel.state(full).live) eq unsafe.LiveHandle.poller(UDPChannel.state(single).live),
+                           "the two channels are on different loops"
+                         )
+                       )
+                  _ <- sender.sendBatch(List.fill(burst)(one(full.localAddress))).absolve
+                  _ <- sender.sendBatch(List(one(single.localAddress))).absolve
+                  fullDrain = full
+                                .consume[DrainStop] { (_, _) =>
+                                  drained.incrementAndGet(): Unit
+                                  Right(())
+                                }
+                                .either
+                  singleDrain = single
+                                  .consume[DrainStop] { (_, _) =>
+                                    servedAfter.set(drained.get())
+                                    Left(new DrainStop)
+                                  }
+                                  .either
+                  // The single datagram's drain ends the race; the burst's is cancelled with it.
+                  _ <- IO.race(fullDrain.absolve, singleDrain.absolve).timeout(5.seconds)
+                  _ <- IO(assert(servedAfter.get() < burst, s"the single datagram was served after ${servedAfter.get()} of the burst"))
+                yield ()
+                end for
+              }
+          )
+      )
+      .absolve
+      .timeout(15.seconds)
+  }
+
   test("a datagram larger than UDP carries fails with MessageTooLarge") {
     UDP
       .channel(v4, ChannelConfig.default)
@@ -227,3 +347,6 @@ final class UDPChannelSpec extends EmileSuite:
   private inline val IpPmtudiscDo = 2
 
 end UDPChannelSpec
+
+// Ends the single channel's drain in the bounded-drain row.
+final private class DrainStop extends Exception("stop", null, false, false) // scalafix:ok DisableSyntax.null

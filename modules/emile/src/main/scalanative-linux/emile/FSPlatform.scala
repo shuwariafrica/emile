@@ -18,13 +18,17 @@ package emile
 import java.nio.file.Path
 import scala.annotation.targetName
 import scala.scalanative.libc.stdlib
+import scala.scalanative.runtime.Intrinsics
+import scala.scalanative.runtime.fromRawPtr
 import scala.scalanative.unsafe.*
 import scala.scalanative.unsigned.*
 
+import boilerplate.CText
 import boilerplate.effect.Eff
 import cats.effect.IO
 
 import emile.unsafe.LibUV
+import emile.unsafe.LibUVPoller
 import emile.unsafe.Poller
 import emile.unsafe.Routing
 import emile.unsafe.StatusCompletion
@@ -112,14 +116,14 @@ private[emile] object FSPlatform:
                   t => cb(Left(EmileError.IO.Unexpected(t))),
                   text
                 )
-                Poller.storeReq(poller, req, completion, cancellable = true)
+                val token = Poller.storeWork(poller, req, completion)
                 val rc = StatfsNative.emile_statfs_submit(poller.loop, req, text.unsafePtr, statfsDone)
                 if rc < 0 then
                   Poller.unstoreReq(poller, req)
                   stdlib.free(req)
                   cb(Left(IOMapping.fromCode(ErrorCode(rc))))
                   None
-                else Some(Routing.onOwner(poller)(LibUV.uv_cancel(req): Unit))
+                else Poller.cancelling(poller, req, token, completion)
           ),
           EmileError.IO.Unexpected(_)
         )
@@ -132,7 +136,73 @@ private[emile] object FSPlatform:
       case _ => ()
     }
 
+  // A file's access and modification times, each as its seconds and nanoseconds, set by threadpool
+  // work in emile_utimens.c: libuv's utime calls take seconds as a double, which keeps about a tenth of
+  // a microsecond of a time in this century. The path is rooted by the request until it returns; an
+  // open file's request counts against its release.
+  private[emile] def setTimesOf(
+    poller: IO[LibUVPoller],
+    target: Either[CText, OpenFile],
+    atime: SetTime,
+    mtime: SetTime
+  ): Eff[EmileError.IO, Unit] =
+    Eff.attempt(
+      poller.flatMap(p =>
+        IO.async[Unit]: cb =>
+          Routing.onOwner(p):
+            val job = allocUtimens()
+            if !target.fold(_ => true, OpenFile.enter) then
+              stdlib.free(job)
+              cb(Left(EmileError.IO.AlreadyClosed))
+              None
+            else
+              val exit = () => target.foreach(OpenFile.exit(_, p))
+              val completion = StatusCompletion(
+                status =>
+                  try
+                    val rc = UtimensNative.emile_utimens_result(job, status)
+                    cb(if rc < 0 then Left(IOMapping.fromCode(ErrorCode(rc))) else Right(()))
+                  finally exit(),
+                t => cb(Left(EmileError.IO.Unexpected(t))),
+                target
+              )
+              val token = Poller.storeWork(p, job, completion)
+              val (aKind, aSeconds, aNanos) = timeOf(atime)
+              val (mKind, mSeconds, mNanos) = timeOf(mtime)
+              val text = target.fold(_.unsafePtr, _ => fromRawPtr[CChar](Intrinsics.castLongToRawPtr(0L)))
+              val fd = target.fold(_ => -1, OpenFile.descriptor)
+              val rc =
+                UtimensNative.emile_utimens_submit(p.loop, job, text, fd, aKind, aSeconds, aNanos, mKind, mSeconds, mNanos, utimensDone)
+              if rc < 0 then
+                Poller.unstoreReq(p, job)
+                stdlib.free(job)
+                cb(Left(IOMapping.fromCode(ErrorCode(rc))))
+                exit()
+                None
+              else Poller.cancelling(p, job, token, completion)
+            end if
+      ),
+      EmileError.IO.Unexpected(_)
+    )
+
+  // emile_utimens.h's kinds: a given instant, now, or left as it is.
+  private def timeOf(set: SetTime): (CInt, Long, CLong) = set match
+    case SetTime.At(time) => (0, time.seconds, time.nanos.toSize)
+    case SetTime.Now => (1, 0L, 0.toSize)
+    case SetTime.Omit => (2, 0L, 0.toSize)
+
+  private val utimensDone: CFuncPtr2[Ptr[Byte], CInt, Unit] = (req: Ptr[Byte], status: CInt) =>
+    Poller.enterFinalReq(req)(stdlib.free(req)) {
+      case completion: StatusCompletion => completion.complete(status)
+      case _ => ()
+    }
+
   // scalafix:off DisableSyntax
+  private def allocUtimens(): Ptr[Byte] =
+    val job = stdlib.calloc(1.toCSize, UtimensNative.emile_utimens_job_size())
+    if job == null then throw new OutOfMemoryError("emile: utimens request allocation failed")
+    else job
+
   private def allocStatfs(): Ptr[Byte] =
     val req = stdlib.calloc(1.toCSize, StatfsNative.emile_statfs_request_size())
     if req == null then throw new OutOfMemoryError("emile: statfs request allocation failed")
@@ -140,6 +210,24 @@ private[emile] object FSPlatform:
   // scalafix:on DisableSyntax
 
 end FSPlatform
+
+@extern private object UtimensNative:
+  def emile_utimens_job_size(): CSize = extern
+  def emile_utimens_submit(
+    loop: Ptr[Byte],
+    job: Ptr[Byte],
+    path: CString,
+    fd: CInt,
+    accessKind: CInt,
+    accessSeconds: Long,
+    accessNanos: CLong,
+    modifyKind: CInt,
+    modifySeconds: Long,
+    modifyNanos: CLong,
+    done: CFuncPtr2[Ptr[Byte], CInt, Unit]
+  ): CInt = extern
+  def emile_utimens_result(job: Ptr[Byte], status: CInt): CInt = extern
+end UtimensNative
 
 @extern private object StatfsNative:
   def emile_statfs_request_size(): CSize = extern

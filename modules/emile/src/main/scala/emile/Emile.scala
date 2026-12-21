@@ -113,22 +113,23 @@ object Emile:
     * foreign-entry seam the [[runtime]] resources wrap, for an embedder with no ambient runtime to
     * run a `Resource` in.
     *
-    * Three rules bound its use, and breaking any of them is a native fault rather than an
-    * exception. Create it on the thread that initialised the Scala Native runtime. Shut it down
-    * with `IORuntime.shutdown()`, from any thread the runtime created or registered. And never
-    * enter Scala from a thread the runtime did not create: a foreign thread must cross into the
-    * process through C alone - which is what [[CInbox]] exists to make possible.
+    * Create it on the thread that initialised the Scala Native runtime, and shut it down with
+    * `IORuntime.shutdown()` from any thread the runtime created or registered; breaking either is a
+    * native fault rather than an exception. Scala Native 0.5.13 lets a thread it did not create run
+    * Scala through an exported method or a function-pointer callback, but emile's runtime and
+    * cats-effect are not shown to work from such a thread, so a host thread crosses into emile
+    * through [[CInbox]]'s C post, which runs no Scala.
     */
   def unsafeRuntime(): IORuntime = unsafeRuntime(LoopConfig.default)
 
-  /** As the no-argument [[unsafeRuntime]], with the loop tuned by `config`. The same three rules
-    * bound its use.
+  /** As the no-argument [[unsafeRuntime]], with the loop tuned by `config`. The same rules bound
+    * its use.
     */
   def unsafeRuntime(config: LoopConfig): IORuntime =
     unsafeRuntime(config, LibUVPollingSystem.defaultOffloadParallelism)
 
   /** As the no-argument [[unsafeRuntime]], with the loop tuned by `config` and an offload lane of
-    * `offloadParallelism` threads. The same three rules bound its use.
+    * `offloadParallelism` threads. The same rules bound its use.
     */
   def unsafeRuntime(config: LoopConfig, offloadParallelism: Int): IORuntime =
     IORuntimeBuilder().setPollingSystem(LibUVPollingSystem(config, offloadParallelism)).build()

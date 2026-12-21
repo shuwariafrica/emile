@@ -28,10 +28,11 @@ object Net:
 
   /** Every address bound to an active network interface (`getifaddrs`), as [[InterfaceAddress]]es -
     * one per bound address, so a dual-stack interface appears several times under one name. Reads
-    * host state directly; it needs no libuv loop.
+    * host state directly, on a blocking thread rather than the caller's loop: a host with thousands
+    * of interfaces makes it a long read. It needs no libuv loop.
     */
   def interfaces: Eff[EmileError.IO, List[InterfaceAddress]] =
-    Eff.attempt(IO.delay(enumerate()).flatMap(IO.fromEither), EmileError.IO.Unexpected(_))
+    Eff.attempt(IO.blocking(enumerate()).flatMap(IO.fromEither), EmileError.IO.Unexpected(_))
 
   // FFI: the addresses out-parameter, sockaddr-union reinterpretation, and the single-block free.
   // scalafix:off DisableSyntax

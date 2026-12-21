@@ -204,8 +204,11 @@ object EmileError:
     sealed abstract class AlreadyClosed private () extends EmileError("Resource already closed", None) with IO
     case object AlreadyClosed extends AlreadyClosed
 
-    /** Operations on one socket must be serialised: a second read (or second write) started while
-      * one is already in flight fails with this rather than racing the shared per-direction buffer.
+    /** An operation started while another holds what it needs: a second reader on a resource whose
+      * readers share one buffer or one waiter (a socket's or a pipe's reads, a poll, a watch, a C
+      * inbox); a write, half-close or reset while a socket's `sendFile` bypasses its write queue;
+      * or a reset after a half-close. Writes alone are never refused: concurrent writes queue in
+      * order.
       */
     sealed abstract class ConflictingOperation private ()
         extends EmileError("A concurrent operation conflicts with one already in flight on this resource", None)
@@ -249,6 +252,13 @@ object EmileError:
 
     final case class System(code: ErrorCode) extends EmileError("", None) with Spawn:
       override def getMessage: String = ErrorCode.describe(code)
+
+    /** A step of the child's creation before its program failed with `code`: the program itself is
+      * named by [[NotFound]], [[PermissionDenied]] and [[System]], so a missing working directory
+      * or a refused change of credentials is never read as a missing or forbidden program.
+      */
+    final case class Setup(step: SpawnStep, code: ErrorCode) extends EmileError("", None) with Spawn:
+      override def getMessage: String = s"${SpawnStep.label(step)}: ${ErrorCode.describe(code)}"
 
     final class Unexpected private (val cause: Throwable) extends EmileError("", Some(cause)) with Spawn:
       override def getMessage: String = s"Unexpected spawn failure: ${cause.getMessage}"
@@ -409,3 +419,47 @@ private[emile] object DNSMapping:
     case ErrorCode.EAI_NONAME | ErrorCode.EAI_NODATA => EmileError.DNS.UnknownHost(host)
     case ErrorCode.EAI_AGAIN => EmileError.DNS.TemporaryFailure(host)
     case other => EmileError.DNS.System(other)
+
+/** A step of a child's creation, in the order they are taken, before its program runs. */
+enum SpawnStep derives CanEqual:
+  /** Creating the process itself, which a process limit or a sandbox may refuse. */
+  case Create
+
+  /** Leading a session of its own. */
+  case Session
+
+  /** Leading a process group of its own. */
+  case Group
+
+  /** Creating the process that keeps the group's number its own. */
+  case Anchor
+
+  /** Placing the child's descriptors, `/dev/null` among them. */
+  case Descriptors
+
+  /** Changing to the working directory. */
+  case WorkingDirectory
+
+  /** Changing the group and user identities. */
+  case Credentials
+
+  /** Setting the signal the child takes when this process dies. */
+  case ParentDeath
+
+  /** Returning every signal to its default and clearing the mask. */
+  case SignalMask
+end SpawnStep
+
+/** Names for [[SpawnStep]]. */
+object SpawnStep:
+  /** The step as a failure's message names it. */
+  def label(step: SpawnStep): String = step match
+    case Create => "creating the process"
+    case Session => "new session"
+    case Group => "new process group"
+    case Anchor => "process group anchor"
+    case Descriptors => "descriptors"
+    case WorkingDirectory => "working directory"
+    case Credentials => "credentials"
+    case ParentDeath => "parent-death signal"
+    case SignalMask => "signal mask"

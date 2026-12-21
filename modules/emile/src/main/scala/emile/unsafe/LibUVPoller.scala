@@ -85,9 +85,10 @@ final private[emile] class LibUVPoller(val config: LoopConfig, drives: LibUVPoll
   // starts: no wake reaches a handle close() has freed, and no runnable is queued behind its drain.
   private val sending: AtomicInteger = new AtomicInteger(0)
 
-  // What close() stops before it closes the loop's handles: a sender that lives outside the
-  // runtime - a host thread posting to a CInbox - and would otherwise wake a handle close() has
-  // freed. Keyed by that handle's address; added and removed on the loop thread.
+  // What close() runs before it closes the loop's handles: the stop of a sender that lives outside
+  // the runtime - a host thread posting to a CInbox - which would otherwise wake a handle close() has
+  // freed, or the free of C memory kept for a handle's life. Keyed by that handle's address; added and
+  // removed on the loop thread.
   private val quiescers: TrieMap[Long, Runnable] = new TrieMap[Long, Runnable]()
 
   def quiesceAtClose(handle: Ptr[Byte], stop: Runnable): Unit = quiescers.put(handle.toLong, stop): Unit

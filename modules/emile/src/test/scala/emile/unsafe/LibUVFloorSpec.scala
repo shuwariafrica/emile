@@ -18,18 +18,16 @@ package emile.unsafe
 import scala.scalanative.unsafe.*
 import scala.scalanative.unsigned.*
 
-// The libuv floor, 1.51.0, as the first poller checks it against the libuv this process runs. CI's
-// cell built on libuv 1.51.0 alone runs this at the floor itself.
+// The libuv floor, 1.51.0, as the first poller checks it against the libuv this process runs.
 final class LibUVFloorSpec extends munit.FunSuite:
 
-  test("the floor check accepts a libuv at or above 1.51.0") {
-    val running = FloorTest.uv_version()
-    assert(running >= 0x013300.toUInt, f"this process runs libuv ${running.toInt}%06x, below the floor")
-    assertEquals(FloorTest.emile_libuv_floor_met(), 1)
-    LibUVFloor.require()
+  test("the floor refuses a libuv below 1.51.0 and admits 1.51.0 and later") {
+    assertEquals(FloorTest.emile_libuv_floor_admits(0x0132ff.toUInt), 0, "1.50.255 admitted")
+    assertEquals(FloorTest.emile_libuv_floor_admits(0x012fff.toUInt), 0, "1.47.255 admitted")
+    assertEquals(FloorTest.emile_libuv_floor_admits(0x013300.toUInt), 1, "1.51.0 refused")
+    assertEquals(FloorTest.emile_libuv_floor_admits(0x020000.toUInt), 1, "2.0.0 refused")
   }
 
 @extern
 private object FloorTest:
-  def uv_version(): CUnsignedInt = extern
-  def emile_libuv_floor_met(): CInt = extern
+  def emile_libuv_floor_admits(version: CUnsignedInt): CInt = extern

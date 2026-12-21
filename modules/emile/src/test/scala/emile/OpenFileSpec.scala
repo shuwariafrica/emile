@@ -69,8 +69,8 @@ final class OpenFileSpec extends EmileSuite:
   test("an open cancelled while blocked, then completing, closes the orphaned descriptor rather than leaking it") {
     // A read-only FIFO open blocks until a writer appears, so the timeout cancels it while the worker is
     // still inside open() - uv_cancel cannot stop it. Opening a writer then lets the open complete into
-    // openDeliver with the cancelled flag set, which closes the now-orphaned fd. Iterated, with the
-    // process descriptor count checked before and after, so a leaked descriptor per iteration would show.
+    // an abandoned hand-over, which closes the descriptor no fibre received. Iterated, with the process
+    // descriptor count checked before and after, so a leaked descriptor per iteration would show.
     fifo.use: path =>
       val cancelBlockedOpen = OpenFile.open(Path.of(path)).use(_ => Eff.succeed(())).absolve.timeout(200.millis).attempt.void
       val unblock = IO.blocking { val w = new FileOutputStream(path); w.close() }

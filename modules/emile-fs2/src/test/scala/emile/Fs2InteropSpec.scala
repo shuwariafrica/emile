@@ -16,6 +16,7 @@
 package emile
 
 import java.net.StandardSocketOptions
+import scala.annotation.nowarn
 import scala.concurrent.duration.*
 
 import boilerplate.effect.Eff
@@ -106,6 +107,31 @@ final class Fs2InteropSpec extends Fs2EmileSuite:
         _ <- IO(assertEquals(unsupported, None))
       yield ()
   }
+
+  test("isOpen answers true while the socket is held and false once it is released") {
+    TCP
+      .bind(anyLoopback)
+      .use(server =>
+        TCP
+          .connect(server.address)
+          .absolve
+          .allocated
+          .flatMap { (socket, release) =>
+            val fs2Sock = socket.asFs2
+            for
+              held <- openNow(fs2Sock)
+              _ <- release
+              released <- openNow(fs2Sock)
+            yield assertEquals((held, released), (true, false))
+          }
+      )
+      .absolve
+      .timeout(5.seconds)
+  }
+
+  // fs2 3.13 deprecated isOpen with no replacement; emile's adapter still answers it truly.
+  @nowarn("cat=deprecation")
+  private def openNow(socket: fs2.io.net.Socket[IO]): IO[Boolean] = socket.isOpen
 
   // Binds, connects a client, and runs `f` on the connected socket's fs2 view. The kernel completes
   // the handshake off the listener backlog, so no server-side accept is needed to read the client's

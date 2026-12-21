@@ -73,6 +73,49 @@ final class DNSSpec extends EmileSuite:
       assert(refusedWith(octal, "leading zeros"), s"0177.0.0.1: $octal")
   }
 
+  // A text longer than any address is no literal, so the rule parses it as none: without that bound, 127
+  // one-digit labels cost a parse per part, past the loop's budget.
+  test("the rule parses no text longer than a literal as an address") {
+    var parses = 0 // scalafix:ok DisableSyntax.var
+    val counting = new Vocabulary[IpAddress]:
+      def parse(text: String): Option[IpAddress] =
+        parses += 1
+        IpAddress.fromString(text)
+      def zoned(address: IpAddress): Boolean = address.fold(_ => false, _ => true)
+    ResolverRule.check(List.fill(127)("1").mkString("."), counting): Unit
+    assertEquals(parses, 0, "a 253-character text was parsed as an address")
+    ResolverRule.check("2001:db8::1", counting): Unit
+    assertEquals(parses, 1)
+  }
+
+  // The rule runs on the calling loop worker, so its costliest admitted texts and a zone's lookup each stay
+  // within the loop's 100 us budget at the 90th percentile, linked as a release build links it.
+  test("the rule's costliest texts and a zone's lookup stay within the loop's budget") {
+    val vocabulary = new Vocabulary[IpAddress]:
+      def parse(text: String): Option[IpAddress] = IpAddress.fromString(text)
+      def zoned(address: IpAddress): Boolean = address.fold(_ => false, _ => true)
+    val label = "a" * 62
+    val classes: List[(String, () => Unit)] = List(
+      "127 one-digit labels" -> (() => ResolverRule.check(List.fill(127)("1").mkString("."), vocabulary): Unit),
+      "a zoned IPv6 literal" -> (() => ResolverRule.check("fe80::1%lo", vocabulary): Unit),
+      "a 253-character name" -> (() => ResolverRule.check(List.fill(4)(label).mkString(".") + ".com", vocabulary): Unit),
+      "a refused non-ASCII name" -> (() => ResolverRule.check("b\u00fccher.example", vocabulary): Unit),
+      "a zone's lookup" -> (() => unsafe.ZoneScope.of("lo"): Unit)
+    )
+    classes.foreach { (name, run) =>
+      (1 to 200).foreach(_ => run())
+      val nanos = Array
+        .tabulate(1000) { _ =>
+          val start = System.nanoTime()
+          run()
+          System.nanoTime() - start
+        }
+        .sorted
+      val p90 = nanos(900)
+      assert(p90 < 100000L, s"$name took $p90 ns at the 90th percentile")
+    }
+  }
+
   test("text past a name's length is refused before it is read") {
     for
       long <- DNS.resolve("a" * 600).either.absolve

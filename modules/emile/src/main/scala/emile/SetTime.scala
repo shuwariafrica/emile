@@ -17,20 +17,9 @@ package emile
 
 /** How one timestamp is to be set by [[FS$ FS]].setTimes: to an explicit [[FileTime]] (`At`), to
   * the current wall-clock time (`Now`), or left unchanged (`Omit`). The two timestamps - access and
-  * modification - are chosen independently. Mapped to the `uv_fs_utime` seconds-as-double sentinels
-  * on [[SetTime$ SetTime]].
+  * modification - are chosen independently.
   */
 enum SetTime derives CanEqual:
   case At(time: FileTime)
   case Now
   case Omit
-
-/** The `uv_fs_utime` value mapping for [[SetTime]]. */
-object SetTime:
-
-  // uv_fs_utime reads seconds-as-double: a finite value sets that time, +infinity means "now"
-  // (UV_FS_UTIME_NOW), NaN means "leave unchanged" (UV_FS_UTIME_OMIT).
-  private[emile] def toDouble(set: SetTime): Double = set match
-    case At(time) => time.toSecondsDouble
-    case Now => Double.PositiveInfinity
-    case Omit => Double.NaN

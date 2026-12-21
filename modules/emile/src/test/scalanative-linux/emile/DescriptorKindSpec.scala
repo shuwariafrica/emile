@@ -74,7 +74,9 @@ final class DescriptorKindSpec extends EmileSuite:
       .use { fd =>
         DescriptorKind.read(fd).absolve.flatMap { kind =>
           assertEquals(kind, DescriptorKind.Socket(SocketFamily.IPv4(IPProtocol.MPTCP), SocketType.Stream, listening = true))
-          TCP.adopt(fd, TCPOptions.server).use(server => IO(assert(server.address.port.value > 0))).absolve
+          // The adopt owns, and closes, the descriptor it takes: it takes a duplicate, and this row's
+          // own stays this row's to close.
+          TCP.adopt(unistd.dup(fd), TCPOptions.server).use(server => IO(assert(server.address.port.value > 0))).absolve
         }
       }
       .timeout(10.seconds)

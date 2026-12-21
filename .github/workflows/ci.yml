@@ -34,37 +34,37 @@ jobs:
             arch: x86_64
             runtime: "glibc"
             runner: ubuntu-26.04
-            dockerImage: shuwariafrica/el10-jdk:25
+            dockerImage: shuwariafrica/el10-jdk:25@sha256:8d89022ed9a9ad7984b35341c638a236e4037470f2bda3dd4faff8731d5c9e6c
           - link: dynamic
             family: linux
             arch: aarch64
             runtime: "glibc"
             runner: ubuntu-26.04-arm
-            dockerImage: shuwariafrica/el10-jdk:25
+            dockerImage: shuwariafrica/el10-jdk:25@sha256:8d89022ed9a9ad7984b35341c638a236e4037470f2bda3dd4faff8731d5c9e6c
           - link: dynamic
             family: linux
             arch: x86_64
             runtime: "musl"
             runner: ubuntu-26.04
-            dockerImage: shuwariafrica/alpine-jdk:25
+            dockerImage: shuwariafrica/alpine-jdk:25@sha256:308d7d74c46e37833f4f2ae46844d01e4e0dedb314bf9e77c2bc5a8c6018aebd
           - link: dynamic
             family: linux
             arch: aarch64
             runtime: "musl"
             runner: ubuntu-26.04-arm
-            dockerImage: shuwariafrica/alpine-jdk:25
+            dockerImage: shuwariafrica/alpine-jdk:25@sha256:308d7d74c46e37833f4f2ae46844d01e4e0dedb314bf9e77c2bc5a8c6018aebd
           - link: static
             family: linux
             arch: x86_64
             runtime: "musl"
             runner: ubuntu-26.04
-            dockerImage: shuwariafrica/alpine-jdk:25
+            dockerImage: shuwariafrica/alpine-jdk:25@sha256:308d7d74c46e37833f4f2ae46844d01e4e0dedb314bf9e77c2bc5a8c6018aebd
           - link: static
             family: linux
             arch: aarch64
             runtime: "musl"
             runner: ubuntu-26.04-arm
-            dockerImage: shuwariafrica/alpine-jdk:25
+            dockerImage: shuwariafrica/alpine-jdk:25@sha256:308d7d74c46e37833f4f2ae46844d01e4e0dedb314bf9e77c2bc5a8c6018aebd
     runs-on: ${{ matrix.runner }}
     env:
       DOCKER_IMAGE: ${{ matrix.dockerImage }}
@@ -161,15 +161,17 @@ jobs:
       - name: Verify Source Formatting
         id: scalafmt
         continue-on-error: true
-        run: timeout -k 30s 10m sbt --server -batch scalafmtCheckAll scalafmtSbtCheck
+        run: >-
+          timeout -k 30s 10m sbt --server -batch
+          "scalafmtCheckAll; scalafmtSbtCheck; emile-stress/scalafmtCheckAll; emile-contract/scalafmtCheckAll"
       - name: Verify Linting Conformity
         id: scalafix
         continue-on-error: true
-        run: timeout -k 30s 10m sbt --server -batch "scalafixAll --check"
+        run: timeout -k 30s 10m sbt --server -batch "scalafixAll --check; emile-stress/scalafixAll --check"
       - name: Verify File Header Conformity
         id: headers
         continue-on-error: true
-        run: timeout -k 30s 10m sbt --server -batch headerCheckAll
+        run: timeout -k 30s 10m sbt --server -batch "headerCheckAll; emile-stress/headerCheckAll; emile-contract/headerCheckAll"
       - name: Verify the Shared Sources Against the Platform Contract
         id: contract
         continue-on-error: true
@@ -206,7 +208,7 @@ jobs:
 
   publish_snapshot:
     name: "publish / snapshot"
-    needs: [ test_native, static-analysis, stress ]
+    needs: [ test_native, test_libuv_floor, static-analysis, stress ]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-26.04
     container: shuwariafrica/el10-jdk:25@sha256:8d89022ed9a9ad7984b35341c638a236e4037470f2bda3dd4faff8731d5c9e6c
@@ -234,7 +236,7 @@ jobs:
 
   central_release:
     name: "publish / central"
-    needs: [ test_native, static-analysis, stress ]
+    needs: [ test_native, test_libuv_floor, static-analysis, stress ]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-26.04
     container: shuwariafrica/el10-jdk:25@sha256:8d89022ed9a9ad7984b35341c638a236e4037470f2bda3dd4faff8731d5c9e6c

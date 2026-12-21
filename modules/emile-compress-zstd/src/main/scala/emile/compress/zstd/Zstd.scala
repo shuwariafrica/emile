@@ -50,29 +50,39 @@ object Encoder:
     private[zstd] val scratch: Ptr[Byte],
     private[zstd] val placement: Placement
   ):
+    // Set by the release before it frees anything; a plain flag, as one fibre drives a session.
+    private[zstd] var released: Boolean = false // scalafix:ok DisableSyntax.var
 
     // Compresses the bytes `input` views, for the seam.
     private[zstd] def updateView(input: Slice[Read]): Eff[Nothing, Chunk[Byte]] =
-      Placement.run(placement, input.length.toLong, ends = false)(Native.encode(cctx, scratch, input, ZConst.EContinue))
+      Placement.run(placement, input.length.toLong, ends = false)(Native.encode(live, scratch, input, ZConst.EContinue))
 
     /** Flush pending output without ending the frame. */
     def flush: Eff[Nothing, Chunk[Byte]] =
-      Placement.run(placement, 0L, ends = true)(Native.encode(cctx, scratch, Slice.of(scratch, 0), ZConst.EFlush))
+      Placement.run(placement, 0L, ends = true)(Native.encode(live, scratch, Slice.of(scratch, 0), ZConst.EFlush))
 
     /** Finish the frame, emitting any remaining output. */
     def finish: Eff[Nothing, Chunk[Byte]] =
-      Placement.run(placement, 0L, ends = true)(Native.encode(cctx, scratch, Slice.of(scratch, 0), ZConst.EEnd))
+      Placement.run(placement, 0L, ends = true)(Native.encode(live, scratch, Slice.of(scratch, 0), ZConst.EEnd))
 
     /** Reset the session, so the next input starts a fresh frame independent of this one. */
     def reset: Eff[Nothing, Unit] =
-      IO { val _ = zstd.ZSTD_CCtx_reset(cctx, ZConst.ResetSessionOnly) }
+      IO { val _ = zstd.ZSTD_CCtx_reset(live, ZConst.ResetSessionOnly) }
+
+    // The context, for a call: a session used after its release is the program's error, and reaches no
+    // freed state.
+    private def live: Ptr[Byte] =
+      if released then throw new IllegalStateException("emile: a zstd encoder session was used after its release") // scalafix:ok DisableSyntax.throw
+      cctx
   end Session
 
   /** The [[Session]]'s update, from [[EncoderSeams]]. */
   object Session:
     export EncoderSeams.*
 
-  /** A zstd encoder, released (freeing the context) when the resource closes. */
+  /** A zstd encoder, released (freeing the context) when the resource closes. A call after the
+    * release fails as a defect.
+    */
   def session(params: ZstdParams): EffResource[Nothing, Session] =
     EffResource.make[Nothing, Session](acquire(params))(release)
 
@@ -91,10 +101,13 @@ object Encoder:
       if Native.isNull(cctx) then IO.raiseError(CompressError.Unexpected(new IllegalStateException("zstd CStream allocation failed")))
       else IO(new Session(cctx, Native.scratch(), Placement.zstd(params.level)))
 
+  // A second release does nothing.
   private def release(session: Session): Eff[Nothing, Unit] =
     IO {
-      val _ = zstd.ZSTD_freeCStream(session.cctx)
-      Native.free(session.scratch)
+      if !session.released then
+        session.released = true
+        val _ = zstd.ZSTD_freeCStream(session.cctx)
+        Native.free(session.scratch)
     }
 end Encoder
 
@@ -115,16 +128,20 @@ object Decoder:
     private[zstd] val scratch: Ptr[Byte],
     private[zstd] val budget: Budget):
     private[zstd] var total: Long = 0L // scalafix:ok DisableSyntax.var
-    private[zstd] var finished: Boolean = false // scalafix:ok DisableSyntax.var
+    private[zstd] var atBoundary: Boolean = true // scalafix:ok DisableSyntax.var
+    private[zstd] var frames: Int = 0 // scalafix:ok DisableSyntax.var
+    // Set by the release before it frees anything; a plain flag, as one fibre drives a session.
+    private[zstd] var released: Boolean = false // scalafix:ok DisableSyntax.var
 
     // Decompresses the bytes `input` views, for the seam.
     private[zstd] def updateView(input: Slice[Read]): Eff[CompressError, Chunk[Byte]] =
       Decoding.run(
         Eff.delay(
-          Native.decode(dctx, scratch, input, budget, total) match
+          Native.decode(live, scratch, input, budget, total, atBoundary, frames) match
             case Right(step) =>
               total = step.total
-              finished = step.finished
+              atBoundary = step.atBoundary
+              frames = step.frames
               Right(step.output)
             case Left(error) => Left(error)
         )
@@ -133,20 +150,34 @@ object Decoder:
     /** Reset the session, so the next input decodes a fresh frame independent of this one. */
     def reset: Eff[Nothing, Unit] =
       IO {
-        val _ = zstd.ZSTD_DCtx_reset(dctx, ZConst.ResetSessionOnly)
+        val _ = zstd.ZSTD_DCtx_reset(live, ZConst.ResetSessionOnly)
         total = 0L
-        finished = false
+        atBoundary = true
+        frames = 0
       }
 
+    // Fails with Truncated when the input ended inside a frame, or held none.
     private[zstd] def finishCheck: Eff[CompressError, Unit] =
-      Eff.delay(if finished then Right(()) else Left(CompressError.Truncated))
+      Eff.delay {
+        val _ = live
+        if atBoundary && frames > 0 then Right(()) else Left(CompressError.Truncated)
+      }
+
+    // The context, for a call: a session used after its release is the program's error, and reaches no
+    // freed state.
+    private def live: Ptr[Byte] =
+      if released then throw new IllegalStateException("emile: a zstd decoder session was used after its release") // scalafix:ok DisableSyntax.throw
+      dctx
   end Session
 
   /** The [[Session]]'s update, from [[DecoderSeams]]. */
   object Session:
     export DecoderSeams.*
 
-  /** A zstd decoder, released (freeing the context) when the resource closes. */
+  /** A zstd decoder, released (freeing the context) when the resource closes. Its data is one or
+    * more frames, decoded in turn; bytes that begin no frame are [[CompressError.Malformed]]. A
+    * call after the release fails as a defect.
+    */
   def session(params: ZstdDecodeParams): EffResource[Nothing, Session] =
     EffResource.make[Nothing, Session](acquire(params))(release)
 
@@ -167,9 +198,12 @@ object Decoder:
       if Native.isNull(dctx) then IO.raiseError(CompressError.Unexpected(new IllegalStateException("zstd DStream allocation failed")))
       else IO(new Session(dctx, Native.scratch(), params.budget))
 
+  // A second release does nothing.
   private def release(session: Session): Eff[Nothing, Unit] =
     IO {
-      val _ = zstd.ZSTD_freeDStream(session.dctx)
-      Native.free(session.scratch)
+      if !session.released then
+        session.released = true
+        val _ = zstd.ZSTD_freeDStream(session.dctx)
+        Native.free(session.scratch)
     }
 end Decoder

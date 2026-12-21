@@ -15,10 +15,6 @@
  */
 package emile
 
-import scala.scalanative.libc.errno as libcErrno
-import scala.scalanative.posix.sys.stat
-import scala.scalanative.unsigned.*
-
 import boilerplate.effect.Eff
 import cats.effect.IO
 
@@ -33,11 +29,12 @@ private[emile] object StreamServerPlatform:
 
   extension (server: IPCServer)
 
-    /** Set the socket file's permission bits with `chmod(2)`, for a server whose address is a
-      * filesystem [[IPCAddress.Path]]; an abstract-namespace or autobind server has no file and is
-      * refused. Prefer [[IPCOptions]]`.permissions`, which applies them before the server ever
-      * accepts - this is for a mode that is only known later. It acts on the bound path, so a call
-      * after the server's release reaches whatever now holds that path.
+    /** Set the socket file's permission bits, for a server whose address is a filesystem
+      * [[IPCAddress.Path]]; an abstract-namespace or autobind server has no file and is refused.
+      * Prefer [[IPCOptions]]`.permissions`, which applies them before the server ever accepts -
+      * this is for a mode that is only known later. The mode is set through the file at the bound
+      * path, which must be a socket this process owns: anything else there, a symbolic link among
+      * them, fails as `ENOTSOCK`, and another owner's socket as `EPERM`, with no mode changed.
       */
     def chmod(permissions: Permissions): Eff[EmileError.IO, Unit] =
       server.address match
@@ -53,10 +50,10 @@ private[emile] object StreamServerPlatform:
 
   end extension
 
-  // A path chmod needs no loop thread, so it runs where the caller is.
+  // The mode needs no loop thread, so it is set where the caller is.
   private def chmodPath(path: String, permissions: Permissions): Either[EmileError.IO, Unit] =
     CTexts.of("socket path", path)(EmileError.IO.InvalidArgument(_)).flatMap { text =>
-      if stat.chmod(text.unsafePtr, Permissions.unwrap(permissions).toUInt) == 0 then Right(())
-      else Left(IOMapping.fromCode(ErrorCode(-libcErrno.errno)))
+      val rc = SocketMode.set(text, permissions)
+      if rc == 0 then Right(()) else Left(IOMapping.fromCode(ErrorCode(rc)))
     }
 end StreamServerPlatform

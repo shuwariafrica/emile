@@ -53,7 +53,10 @@ private[brotli] object Native:
 
   def isNull(state: Ptr[Byte]): Boolean = state == null // scalafix:ok DisableSyntax.null
 
-  def scratch(): Ptr[Byte] = scala.scalanative.libc.stdlib.malloc(BConst.ScratchSize.toCSize)
+  def scratch(): Ptr[Byte] =
+    val pointer = scala.scalanative.libc.stdlib.malloc(BConst.ScratchSize.toCSize)
+    if pointer == null then throw new OutOfMemoryError("emile: brotli scratch buffer allocation failed") // scalafix:ok DisableSyntax
+    pointer
 
   def free(pointer: Ptr[Byte]): Unit = scala.scalanative.libc.stdlib.free(pointer)
 
@@ -90,19 +93,25 @@ private[brotli] object Native:
   end encodeLoop
 
   // Decompress `input`, enforcing `budget` on the cumulative output (`total0` carried across calls).
+  // brotli is one stream (RFC 7932): a byte after its end, in this call or a later one, is Malformed.
   def decode(
     state: Ptr[Byte],
     scratchPtr: Ptr[Byte],
     input: Slice[Read],
     budget: Budget,
-    total0: Long
+    total0: Long,
+    ended: Boolean
   ): Either[CompressError, DecodeStep] =
-    val availableIn = stackalloc[CSize](); availableIn(0) = input.length.toCSize
-    val nextIn = stackalloc[Ptr[Byte]](); nextIn(0) = input.unsafePtr
-    val availableOut = stackalloc[CSize]()
-    val nextOut = stackalloc[Ptr[Byte]]()
-    val totalOut = stackalloc[CSize]()
-    decodeLoop(state, scratchPtr, budget, availableIn, nextIn, availableOut, nextOut, totalOut, total0, Chunk.empty[Byte])
+    if ended && input.length > 0 then Left(CompressError.Malformed(AfterEnd))
+    else
+      val availableIn = stackalloc[CSize](); availableIn(0) = input.length.toCSize
+      val nextIn = stackalloc[Ptr[Byte]](); nextIn(0) = input.unsafePtr
+      val availableOut = stackalloc[CSize]()
+      val nextOut = stackalloc[Ptr[Byte]]()
+      val totalOut = stackalloc[CSize]()
+      decodeLoop(state, scratchPtr, budget, availableIn, nextIn, availableOut, nextOut, totalOut, total0, Chunk.empty[Byte])
+
+  private val AfterEnd = "data after the end of the brotli stream"
 
   @annotation.tailrec
   private def decodeLoop(
@@ -126,7 +135,8 @@ private[brotli] object Native:
     if budget.exceededBy(total2) then Left(CompressError.BudgetExceeded(budget.limit))
     else
       result match
-        case BConst.ResultSuccess => Right(DecodeStep(next, total2, true))
+        case BConst.ResultSuccess =>
+          if availableIn(0).toLong > 0L then Left(CompressError.Malformed(AfterEnd)) else Right(DecodeStep(next, total2, true))
         case BConst.ResultNeedsMoreOutput =>
           decodeLoop(state, scratchPtr, budget, availableIn, nextIn, availableOut, nextOut, totalOut, total2, next)
         case BConst.ResultNeedsMoreInput => Right(DecodeStep(next, total2, false))

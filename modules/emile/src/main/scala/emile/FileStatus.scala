@@ -44,9 +44,6 @@ object FileTime:
     /** The nanosecond remainder within the second, `0 .. 999999999`. */
     def nanos: Long = time._2
 
-    // Seconds-as-double, the form uv_fs_utime / uv_fs_futime take.
-    private[emile] def toSecondsDouble: Double = time._1.toDouble + time._2.toDouble / 1e9
-
 end FileTime
 
 /** A file's metadata - the full `stat(2)` record, with times as [[FileTime]]. Produced by

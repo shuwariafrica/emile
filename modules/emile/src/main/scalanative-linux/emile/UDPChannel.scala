@@ -74,6 +74,12 @@ final case class Inbound(payload: Chunk[Byte], envelope: Envelope) derives CanEq
   * to mark it with, an optional `source` address to send from (via PKTINFO), and an optional
   * `gsoSegment` size to segment an oversized payload into that many-byte datagrams in one send.
   * Constructed directly. Its `payload` is an owned view, read only for the synchronous send.
+  *
+  * A send refuses the whole batch as [[EmileError.IO.InvalidArgument]], before any datagram leaves,
+  * for a `source` of the other family than the channel's socket (an IPv4 source on a dual-stack
+  * IPv6 channel is sent as its v4-mapped form), or a `gsoSegment` on a channel whose kernel takes
+  * no GSO, outside 1 to 65,535 bytes, or cutting the payload into more segments than
+  * [[ChannelCaps.maxGsoSegments]].
   */
 final case class Outbound(
   payload: Slice[Read],

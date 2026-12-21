@@ -336,8 +336,11 @@ object Process:
   /** Spawn `config`'s child on the current worker's loop. The process is a resource: on release the
     * config's [[OnExit]] policy is applied, every parent pipe end is closed, and the child is
     * reaped once it exits. Fails with [[EmileError.Spawn]] - `NotFound` for an unresolvable
-    * executable, `PermissionDenied` for a non-executable one, `InvalidArgument` for a file,
-    * argument, environment entry or working directory C would read as other text than it holds.
+    * executable, `PermissionDenied` for a non-executable one, `Setup` naming the step of the
+    * child's creation that failed before its program (a working directory, credentials),
+    * `InvalidArgument` for a file, argument, environment entry or working directory C would read as
+    * other text than it holds, and for an environment name that is empty or holds `=`, which the
+    * child would read as another name.
     */
   def spawn[I <: StdioState, O <: StdioState, E <: StdioState](
     config: ProcessConfig[I, O, E]): EffResource[EmileError.Spawn, Process[I, O, E]] =
@@ -367,8 +370,9 @@ object Process:
     def pid: Pid = Pid.trusted((p: ProcessState).pid)
 
     /** Terminate the child unconditionally and immediately - `SIGKILL` here, and the platform's own
-      * forced termination elsewhere. Once the child has exited this fails with
-      * [[EmileError.IO.AlreadyClosed]].
+      * forced termination elsewhere. A child that leads a group of its own is terminated with every
+      * process in that group, after its own exit too, and this fails as `signalGroup` does; any
+      * other child, once it has exited, fails it with [[EmileError.IO.AlreadyClosed]].
       */
     def kill: Eff[EmileError.IO, Unit] = ProcessPlatform.forceKill(p)
 

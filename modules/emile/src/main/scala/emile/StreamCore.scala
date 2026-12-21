@@ -56,6 +56,9 @@ private[emile] class StreamState(val live: LiveHandle, val readBuffer: NativeBuf
   var pendingWrites: Int = 0 // scalafix:ok DisableSyntax.var
   var sendFileActive: Boolean = false // scalafix:ok DisableSyntax.var
   var outputShutdown: Boolean = false // scalafix:ok DisableSyntax.var
+  // Set by a release that found a sendFile in flight: the worker reads the socket's descriptor, so the
+  // sendFile's completion runs the handle's close.
+  var closeLeft: Boolean = false // scalafix:ok DisableSyntax.var
   // Single-reader guard. Every read mode drives the one per-handle readBuffer and the handle's single
   // read-callback slot, so a second concurrent reader overwrites the first's in-flight read - silent
   // corruption. Held for a read's whole span, including the f that consumes the read's borrowed slice, so
@@ -517,7 +520,7 @@ private[emile] object StreamCore:
       val bufs = stackalloc[LibUV.Buf]()
       bufs._1 = base
       bufs._2 = length.toCSize
-      Poller.storeReq(poller(state), req, new WriteState(state, poller(state), cb, keepAlive), cancellable = false)
+      Poller.storeReq(poller(state), req, new WriteState(state, poller(state), cb, keepAlive))
       // uv_write can write at once: a peer that has gone raises SIGPIPE inside it, which the span
       // holds off and takes back, so the write reports EPIPE instead of ending the process.
       val held = SigPipe.hold()
@@ -606,7 +609,7 @@ private[emile] object StreamCore:
       buf._1 = slice.unsafePtr
       buf._2 = slice.length.toCSize
       i += 1
-    Poller.storeReq(poller(state), req, new WriteState(state, poller(state), cb, slices), cancellable = false)
+    Poller.storeReq(poller(state), req, new WriteState(state, poller(state), cb, slices))
     val held = SigPipe.hold()
     val rc =
       try LibUV.uv_write(req, handle, bufs, nbufs.toUInt, writeCb)
@@ -647,11 +650,13 @@ private[emile] object StreamCore:
   // so no callback fires against it between the close request and the free; then free the read buffer.
   def release(state: StreamState): IO[Unit] =
     LiveHandle
-      .closeOnOwner(state.live) { handle =>
+      .closeOrLeave(state.live) { handle =>
         // The parked read is completed before the stop clears its receiver: nothing signals a
         // released stream, so a read left armed here would never be answered at all.
         terminateRead(state, EmileError.IO.AlreadyClosed)
         stopRead(state, handle)
+        state.closeLeft = state.sendFileActive
+        !state.closeLeft
       }
       .flatMap(_ => IO(state.readBuffer.free()))
 

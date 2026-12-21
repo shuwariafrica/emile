@@ -18,6 +18,7 @@ package emile
 import scala.concurrent.duration.*
 import scala.scalanative.libc.signal as clib
 import scala.scalanative.posix.fcntl
+import scala.scalanative.posix.signal as posixSignal
 import scala.scalanative.posix.stdlib as posixStdlib
 import scala.scalanative.posix.sys.ioctl as ioctlLib
 import scala.scalanative.posix.unistd
@@ -31,6 +32,7 @@ import cats.effect.IO
 import cats.effect.Resource
 
 import emile.unsafe.TtyRawRestore
+import emile.unsafe.TtyRestore
 
 // A pseudo-terminal pair (posix_openpt) is the hermetic stand-in for the probe's `script -qec`
 // harness. The fatal-signal restore leg has no row: a real fatal signal terminates the test process,
@@ -91,6 +93,67 @@ final class TtySpec extends EmileSuite:
       }
     }
   }
+
+  // In the release modes the collector stops each thread through a fault at its safepoint, and a stack
+  // overflow is the runtime's own fault: the window's restore takes neither, and the terminal comes
+  // back whole after both.
+  test("a raw window survives collections across threads and leaves a stack overflow the program's to catch") {
+    ptyResource.use { pty =>
+      secondaryResource(pty).use { sec =>
+        inspectResource(pty).use { inspect =>
+          Tty
+            .open(sec)
+            .use { tty =>
+              for
+                original <- IO(captureTermios(inspect))
+                inWindow <-
+                  tty.raw.use(_ => IO.blocking((allocateAcross(4, 200000), overflows(), TtyRestore.taken(posixSignal.SIGSEGV)))).absolve
+                (allocated, overflowed, segvTaken) = inWindow
+                restored <- IO(captureTermios(inspect))
+              yield
+                assertEquals(allocated, 4L * 200000L)
+                assert(overflowed, "a stack overflow in the window was not the program's StackOverflowError")
+                assert(!segvTaken, "the window took the runtime's SIGSEGV")
+                assert(restored.sameElements(original), "release restores the original attributes")
+            }
+            .absolve
+            .timeout(60.seconds)
+        }
+      }
+    }
+  }
+
+  // `threads` threads each allocating `arrays` arrays, which forces collections while all of them run.
+  private def allocateAcross(threads: Int, arrays: Int): Long =
+    val counted = new java.util.concurrent.atomic.AtomicLong(0L)
+    val workers = List.fill(threads)(
+      new Thread(() =>
+        (1 to arrays).foreach { i =>
+          val array = new Array[Long](16)
+          array(i & 15) = i.toLong
+          if array(i & 15) == i.toLong then counted.incrementAndGet(): Unit
+        }
+      )
+    )
+    workers.foreach(_.start())
+    workers.foreach(_.join())
+    counted.get()
+
+  // Whether a recursion that outgrows its thread's stack ends in a StackOverflowError the thread catches.
+  // Each frame reads its stack buffer after the call, so no compiler turns the recursion into a loop.
+  private def overflows(): Boolean =
+    val caught = new java.util.concurrent.atomic.AtomicBoolean(false)
+    def deep(n: Int): Int =
+      val frame = stackalloc[Long](16)
+      frame(n & 15) = n.toLong
+      deep(n + 1) + frame(n & 15).toInt
+    val thread = new Thread(() =>
+      try deep(0): Unit
+      catch case _: StackOverflowError => caught.set(true)
+    )
+    thread.start()
+    thread.join()
+    caught.get()
 
   test("the shutdown-hook restore returns a held raw terminal to cooked mode") {
     ptyResource.use { pty =>
