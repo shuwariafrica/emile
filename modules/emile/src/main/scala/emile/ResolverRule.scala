@@ -84,7 +84,7 @@ private[emile] object ResolverRule:
     val parts = text.split("\\.", -1)
     parts.length >= 1 && parts.length <= 4 && parts.forall(part)
 
-  // A text's code points, an unpaired surrogate as its own: Scala Native 0.5.13's `String.codePoints` drops an
+  // A text's code points, an unpaired surrogate as its own: Scala Native 0.5.14's `String.codePoints` drops an
   // unpaired high surrogate, so peer text is read with `codePointAt`.
   private def points(text: String): Array[Int] =
     @tailrec def walk(i: Int, b: mutable.ArrayBuilder[Int]): Array[Int] =
